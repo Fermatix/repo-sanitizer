@@ -764,6 +764,17 @@ def test_url_host_mask_stops_before_markdown_punctuation(pii_defs):
     assert b"client-corp.ru" not in out and b".example.invalid), done." in out, out
 
 
+def test_url_host_scrub_leaves_template_interpolation_alone(url_scrubber):
+    """`https://${req.get('Host')...}${req.url}` became `https://<hash>.example.invalid'Host')...` — a broken redirect."""
+    for src in (b"res.redirect(301, `https://${req.get('Host').replace('www.', '')}${req.url}`)",
+                b"const u = `https://${host}/api`;",
+                b"base: https://{{ api_host }}/v1",
+                b"curl https://$(hostname -f)/health"):
+        assert url_scrubber.message(src) == src, src
+    out = url_scrubber.message(b"fetch(`https://api.acmevendor.io/${path}`)")
+    assert b"acmevendor.io" not in out and b".example.invalid/${path}`)" in out, out
+
+
 def test_public_ip_scrub_skips_svg_path_data(pii_defs):
     """2348a140: the stock Angular welcome page's inline SVG carried a quad of path coordinates that became 203.0.113.x."""
     scr = Scrubber(SALT, pii_pattern_defs=pii_defs, scrub_public_ips=True)
