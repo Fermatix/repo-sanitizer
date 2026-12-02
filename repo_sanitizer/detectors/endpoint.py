@@ -86,8 +86,14 @@ DOMAIN_PATTERN = re.compile(
 # The host never runs into `)` `]` `}` `,` `;` or a sentence-ending `.`: in markdown `[Karma](https://karma-runner.github.io).`
 # the captured host was `karma-runner.github.io).`, so the allowlisted host failed its own check and the mask swallowed
 # `).`, leaving an unclosed link (2348a140).
+# A host run (up to the same delimiters) that contains `$` `{` `(` is a template interpolation, not a host: in
+# ``https://${req.get('Host')…}${req.url}`` the capture was `${req.get(` and the mask broke an Express redirect.
+# The lookahead rejects the whole run rather than excluding the chars from the class, so the engine cannot
+# backtrack to a literal prefix (`api-` in `api-${env}.corp.io`) and mask half a template.
 URL_HOST_PATTERN = re.compile(
-    r"(https?://)(?:([^/@\s\"'<>]*)@)?(\[[0-9A-Fa-f:.]+\]|[^/:\s\"'<>?#\\)\]},;]+(?<!\.))",
+    r"(https?://)(?:([^/@\s\"'<>]*)@)?"
+    r"(?![^/:\s\"'<>?#\\)\]},;]*[${(])"
+    r"(\[[0-9A-Fa-f:.]+\]|[^/:\s\"'<>?#\\)\]},;]+(?<!\.))",
     re.IGNORECASE,
 )
 

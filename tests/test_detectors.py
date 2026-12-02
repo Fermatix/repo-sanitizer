@@ -731,6 +731,26 @@ def test_endpoint_url_host_stops_before_markdown_punctuation():
     assert any("client-corp.ru" in v for v in vals), vals
 
 
+def test_endpoint_url_host_is_never_a_template_interpolation():
+    """An Express redirect `https://${req.get('Host')...}${req.url}` had `${req.get(` taken for a host and masked to
+    `<hash>.example.invalid`, breaking the code. A host run that contains `$` `{` `(` is an interpolation, not a host."""
+    from repo_sanitizer.detectors.endpoint import URL_HOST_PATTERN, EndpointDetector
+    templated = [
+        "res.redirect(301, `https://${req.get('Host').replace('www.', '')}${req.url}`)",
+        "const u = `https://${host}/api`;",
+        "base: https://{{ api_host }}/v1",
+        "curl https://$(hostname -f)/health",
+        "url = 'https://%(host)s/x' % cfg",
+        "const u = `https://api-${env}.acmevendor.io/v1`;",
+    ]
+    for line in templated:
+        assert [m.group(3) for m in URL_HOST_PATTERN.finditer(line)] == [], line
+        assert EndpointDetector().detect(ScanTarget(file_path="src/server/index.js", content=line + "\n")) == [], line
+    # control: a literal host next to an interpolated path is still found
+    line = "fetch(`https://api.acmevendor.io/${path}?q=${q}`)"
+    assert [m.group(3) for m in URL_HOST_PATTERN.finditer(line)] == ["api.acmevendor.io"]
+
+
 def test_endpoint_ignores_dotted_quads_inside_svg_path_data():
     """2348a140: the stock Angular welcome page's inline SVG `<path d="… 3.2.1.4 …">` shipped a 203.0.113.x documentation IP."""
     from repo_sanitizer.detectors.endpoint import EndpointDetector
