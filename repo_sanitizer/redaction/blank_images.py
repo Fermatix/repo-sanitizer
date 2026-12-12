@@ -1,5 +1,5 @@
 """White placeholders for raster images (rulepack policy `blank_raster_images: true`, off by default) — every
-png/jpeg/gif/webp/bmp/ico/tiff blob in the WHOLE history is replaced
+png/jpeg/gif/webp/bmp/ico/tiff/heic/avif blob in the WHOLE history is replaced
 by a blank white image of the SAME format and pixel size under the same path (user decision 2026-09-03: the client
 does not need the pictures; the build must not break; nothing of the original picture may ship — logos, photos,
 map screenshots, EXIF/XMP metadata with author names and paths all go with it). SVG is text and is NOT touched
@@ -23,15 +23,22 @@ MAGIC = (
     (b"MM\x00*", "TIFF"),
 )
 MAX_PIXELS = 100_000_000      # above this the placeholder keeps the aspect ratio at 8192 on the long side (memory)
-FORMATS = ("PNG", "JPEG", "GIF", "WEBP", "BMP", "ICO", "TIFF")
+FORMATS = ("PNG", "JPEG", "GIF", "WEBP", "BMP", "ICO", "TIFF", "AVIF", "HEIF")
+# ISO-BMFF still images (8e432e91: an iPhone IMG_*.heic shipped a real photo — heic/avif are allowed binary extensions but
+# had no magic here): `....ftyp<brand>` with an IMAGE major brand. Video brands (isom, mp41, mp42, qt, M4V …) are not here.
+# Pillow writes AVIF when built with libavif; HEIF has no writer → the PNG fallback (a white PNG under the old name).
+_HEIF_BRANDS = {b"heic": "HEIF", b"heix": "HEIF", b"hevc": "HEIF", b"hevx": "HEIF", b"heim": "HEIF", b"heis": "HEIF",
+                b"hevm": "HEIF", b"hevs": "HEIF", b"mif1": "HEIF", b"msf1": "HEIF", b"avif": "AVIF", b"avis": "AVIF"}
 
 
 def sniff(data: bytes) -> str | None:
-    """Raster format by magic bytes, or None (text, SVG, PDF, fonts, archives, …)."""
+    """Raster format by magic bytes, or None (text, SVG, PDF, fonts, archives, video, …)."""
     if len(data) < 4:
         return None
     if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
         return "WEBP"
+    if data[4:8] == b"ftyp" and data[8:12] in _HEIF_BRANDS:
+        return _HEIF_BRANDS[data[8:12]]
     for magic, fmt in MAGIC:
         if data.startswith(magic):
             return fmt
@@ -41,15 +48,25 @@ def sniff(data: bytes) -> str | None:
 # a raster embedded in a TEXT blob as `data:image/png;base64,…` (CSS background, inline <img>, JSON fixture): the blob
 # blanker never sees it because the blob is text. Every such payload becomes this 1×1 white PNG (3a8089e9: a studio
 # logo rode along inside a vendored CSS blob — "pictures do not ship at all" applies to those too). SVG stays text.
+# JSON-escaped text (2d67cdf4: a face photo inside a JSON fixture, ~97 % of it survived): a JSON serializer may write every
+# `/` as `\/` — in the mime (`image\/png`), in the JPEG signature (`\/9j\/4`) and all through the payload — and .NET's
+# encoder writes `+` / `/` / `=` as `\u002B` / `\u002F` / `\u003D`. The run used to stop at the first escape, so only the
+# head of the picture was blanked. `_B64_UNIT` is one base64 character in any of these spellings; the whole run goes.
+_SLASH = rb"(?:/|\\/|\\u002[fF])"                                  # `/`, JSON `\/`, `\u002F`
+_B64_UNIT = rb"(?:[A-Za-z0-9+/]|\\/|\\u002[bBfF])"                  # one base64 char (padding not included)
+_B64_PAD = rb"(?:=|\\u003[dD])"
 _DATA_URI_IMG_RE = re.compile(
-    rb"data:image/(?:png|jpe?g|gif|webp|bmp|x-icon|vnd\.microsoft\.icon|tiff?)(?:;[a-z0-9=\-]+)*;base64,(?:[A-Za-z0-9+/=]|%2B|%2F|%3D|\s){64,}",
+    rb"data:image(?P<sl>" + _SLASH + rb")(?:png|jpe?g|gif|webp|bmp|x-icon|vnd\.microsoft\.icon|tiff?)(?:;[a-z0-9=\-]+)*;base64,"
+    rb"(?:" + _B64_UNIT + rb"|" + _B64_PAD + rb"|%2B|%2F|%3D|\s|\\[rnt]){64,}",
     re.I)
 WHITE_1X1_PNG_B64 = (b"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGP4DwABAQEAWk1v8QAAAABJRU5ErkJggg==")
 # A raster stored as a BARE base64 attribute value (UiPath `ImageBase64="iVBOR…"`, e92caaeb: 10 screenshots came through
 # byte-identical): the run must START with a raster signature — PNG `iVBORw0KGgo`, JPEG `/9j/4`, GIF `R0lGOD`, WebP
 # `UklGRi` — and be at least 200 base64 chars; a signature inside a longer run (a base64 zip holding a JPEG) is left alone.
-_BARE_B64_IMG_RE = re.compile(rb"(?<![A-Za-z0-9+/])(?:iVBORw0KGgo|/9j/4|R0lGOD[dl]h|UklGRi)[A-Za-z0-9+/]{200,}={0,2}")
-_BARE_B64_HINTS = (b"iVBORw0KGgo", b"/9j/4", b"R0lGOD", b"UklGRi")
+_JPEG_SIG = _SLASH + rb"9j" + _SLASH + rb"4"
+_BARE_B64_IMG_RE = re.compile(rb"(?<![A-Za-z0-9+/])(?:iVBORw0KGgo|" + _JPEG_SIG + rb"|R0lGOD[dl]h|UklGRi)"
+                              + _B64_UNIT + rb"{200,}" + _B64_PAD + rb"{0,2}")
+_BARE_B64_HINTS = (b"iVBORw0KGgo", b"9j/4", b"9j\\/4", b"9j\\u002f4", b"9j\\u002F4", b"R0lGOD", b"UklGRi")
 
 
 class Blanker:
@@ -109,14 +126,17 @@ class Blanker:
         return buf.getvalue()
 
     def blank_data_uris(self, data: bytes) -> bytes:
-        """Replace every base64 raster data URI inside a TEXT blob by a 1×1 white PNG data URI (mime kept as PNG), and
-        every BARE base64 raster payload (an attribute value with no data: prefix) by the bare 1×1 white PNG."""
+        r"""Replace every base64 raster data URI inside a TEXT blob by a 1×1 white PNG data URI (mime kept as PNG), and
+        every BARE base64 raster payload (an attribute value with no data: prefix) by the bare 1×1 white PNG. A JSON
+        `\/` / `\u002F` escape anywhere in the URI or the run is part of it; the replacement has no `/`, `+` or `\`,
+        so it is valid inside a JSON string as it stands."""
         if b"base64," in data:
             def repl(m):
                 self.data_uris += 1
                 self.bytes_in += len(m.group(0))
-                self.bytes_out += 22 + len(WHITE_1X1_PNG_B64)
-                return b"data:image/png;base64," + WHITE_1X1_PNG_B64
+                out = b"data:image" + m.group("sl") + b"png;base64," + WHITE_1X1_PNG_B64   # keep the `\/` escape style
+                self.bytes_out += len(out)
+                return out
             data = _DATA_URI_IMG_RE.sub(repl, data)
         if any(h in data for h in _BARE_B64_HINTS):
             def repl_bare(m):
