@@ -4,9 +4,12 @@ import os
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 from repo_sanitizer.detectors.base import Finding
+
+if TYPE_CHECKING:
+    from repo_sanitizer.finding_log import FindingTally
 
 
 class FileCategory(str, Enum):
@@ -55,8 +58,10 @@ class RunContext:
     post_findings: list[Finding] = field(default_factory=list)
     history_pre_findings: list[Finding] = field(default_factory=list)
     history_post_findings: list[Finding] = field(default_factory=list)
-    history_blob_pre_findings: list[Finding] = field(default_factory=list)
-    history_blob_post_findings: list[Finding] = field(default_factory=list)
+    # run_history_blob_scan returns a FindingTally (repo_sanitizer.finding_log): len() = findings, iteration = one
+    # representative per (detector, category, severity[, value]) group — count with finding_log.count_matching
+    history_blob_pre_findings: "list[Finding] | FindingTally" = field(default_factory=list)
+    history_blob_post_findings: "list[Finding] | FindingTally" = field(default_factory=list)
     redaction_manifest: list[dict] = field(default_factory=list)
     # Parse-validity (path → bool) of every structured config in the ORIGINAL tree,
     # snapshotted before redaction. The PARSEABLE_CONFIGS build-smoke gate re-checks

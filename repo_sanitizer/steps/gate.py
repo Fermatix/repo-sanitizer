@@ -8,6 +8,7 @@ from pathlib import Path
 
 from repo_sanitizer.context import FileAction, RunContext
 from repo_sanitizer.detectors.base import Category, Finding, Severity
+from repo_sanitizer.finding_log import count_matching
 from repo_sanitizer.rulepack import Rulepack
 
 logger = logging.getLogger(__name__)
@@ -58,17 +59,18 @@ def run_gate_check(ctx: RunContext) -> dict:
     results = {}
     gate_timings: dict[str, float] = {}
 
-    # Combine all post-sanitization findings (working tree + commit metadata + historical blobs)
-    all_post = ctx.post_findings + ctx.history_post_findings + ctx.history_blob_post_findings
+    # All post-sanitization findings (working tree + commit metadata + historical blobs). The history blob
+    # findings are a FindingTally (bounded memory, repo_sanitizer.finding_log): count each source on its own.
+    post_sources = (ctx.post_findings, ctx.history_post_findings, ctx.history_blob_post_findings)
 
     for gate_name, gate_def in GATE_DEFINITIONS.items():
         t0 = time.perf_counter()
-        failing = [f for f in all_post if gate_def["check"](f)]
+        failing_count = sum(count_matching(src, gate_def["check"]) for src in post_sources)
         gate_timings[gate_name] = round(time.perf_counter() - t0, 4)
         results[gate_name] = {
-            "passed": len(failing) == 0,
+            "passed": failing_count == 0,
             "description": gate_def["description"],
-            "failing_count": len(failing),
+            "failing_count": failing_count,
         }
 
     # FORBIDDEN_FILES gate

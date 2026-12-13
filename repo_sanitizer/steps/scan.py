@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import logging
 import time
 from pathlib import Path
@@ -10,6 +9,7 @@ from repo_sanitizer.detectors.base import Detector, Finding, ScanTarget, Zone
 from repo_sanitizer.encoding import read_text_detect
 from repo_sanitizer.extractors.fallback import FallbackExtractor
 from repo_sanitizer.extractors.treesitter import TreeSitterExtractor, check_grammar_packages
+from repo_sanitizer.finding_log import write_findings_report
 from repo_sanitizer.rulepack import Rulepack
 
 logger = logging.getLogger(__name__)
@@ -277,15 +277,9 @@ def run_scan(
         k: round(v, 3) for k, v in detector_times.items()
     }
 
-    artifact_path = ctx.artifacts_dir / report_name
-    artifact_path.write_text(
-        json.dumps(
-            [f.to_report() for f in all_findings],
-            indent=2,
-            ensure_ascii=False,
-        ),
-        encoding="utf-8",
-    )
+    # streamed (same bytes): the list of row dicts plus the whole JSON string doubled the peak of a 1.4 M-finding
+    # working tree (scan_report_pre.json was 107 MB on 8d69835f). Never capped — steps.py reads its SECRET rows.
+    write_findings_report(ctx.artifacts_dir / report_name, all_findings)
 
     logger.debug("Scan '%s': %d findings", report_name, len(all_findings))
     return all_findings

@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Optional
@@ -10,12 +11,17 @@ from typing import TYPE_CHECKING, Optional
 from repo_sanitizer.context import RunContext
 from repo_sanitizer.detectors.base import Detector, Finding, ScanTarget
 from repo_sanitizer.encoding import decode_bytes_detect
+from repo_sanitizer.finding_log import FindingReportWriter, FindingTally, history_report_max_rows
 from repo_sanitizer.rulepack import Rulepack
 
 if TYPE_CHECKING:
     from repo_sanitizer.detectors.ner import NERDetector
 
 logger = logging.getLogger(__name__)
+
+# --ner-scope all: text blobs per NER inference call (one call for a smaller history, as before); bounds the decoded
+# contents held for NER — the old single call kept every decoded blob of the whole history in memory
+NER_HISTORY_BATCH = 2000
 
 
 def build_history_detectors(rulepack: Rulepack) -> list[Detector]:
@@ -57,12 +63,20 @@ def run_history_blob_scan(
     detectors: list[Detector],
     report_name: str = "history_blob_scan_pre.json",
     ner_detector: Optional["NERDetector"] = None,
-) -> list[Finding]:
+) -> FindingTally:
     """Scan file contents of every unique blob reachable from any branch or tag.
 
     ``detectors`` runs per-blob (fast, subprocess-free detectors only).
-    ``ner_detector``, when provided, is applied once in a single batched
-    inference call over all decoded blobs after the per-blob loop completes.
+    ``ner_detector``, when provided, is applied in batched inference calls of
+    ``NER_HISTORY_BATCH`` blobs (one call for a history below that), after the
+    per-blob loop has seen them.
+
+    Bounded memory (2026-12-12): the findings are never held as a list. Each
+    finding is streamed to the report as it is found and folded into a
+    ``FindingTally`` (counts + the distinct values later steps read, see
+    ``repo_sanitizer.finding_log``); a blob above ``max_file_mb`` is skipped from
+    its size, without reading it. A data-heavy history (8d69835f, ~1000 findings
+    per blob) used to grow ~0.5 MB RSS per blob and was OOM-killed at 19 GiB.
     """
     rulepack: Rulepack = ctx.rulepack
     work_dir = ctx.work_dir
@@ -83,20 +97,41 @@ def run_history_blob_scan(
     ts_extractor = TreeSitterExtractor(rulepack.extractor)
     fb_extractor = FallbackExtractor(rulepack.extractor.fallback_comment_patterns)
 
-    blobs = _collect_all_blobs(work_dir)
+    blobs = _collect_all_blobs(work_dir, with_sizes=True)
     logger.info("Scanning %d blobs...", len(blobs))
 
-    all_findings: list[Finding] = []
+    tally = FindingTally()
+    report = FindingReportWriter(ctx.artifacts_dir / report_name, max_rows=history_report_max_rows())
+    max_bytes = rulepack.max_file_mb * 1024 * 1024
     detector_times: dict[str, float] = {type(d).__name__: 0.0 for d in detectors}
     if ner_detector is not None:
         detector_times["NERDetector"] = 0.0
     skipped_binary = 0
     skipped_large = 0
     ner_targets: list[ScanTarget] = []
+    # NER rows go AFTER every per-blob row in the report (the order of the old single batch call): spool them
+    ner_spool = tempfile.TemporaryFile("w+", encoding="utf-8") if ner_detector is not None else None
+
+    def _ner_flush() -> None:
+        if not ner_targets:
+            return
+        logger.info("Running NER on %d history blobs...", len(ner_targets))
+        t0 = time.perf_counter()
+        try:
+            ner_findings = ner_detector.detect_batch(ner_targets)
+            for f in ner_findings:
+                f.compute_hash(ctx.salt)
+                tally.add(f)
+                ner_spool.write(json.dumps(f.to_report(), ensure_ascii=False) + "\n")
+        except Exception as e:
+            logger.warning("NER history blob scan failed: %s", e)
+        finally:
+            detector_times["NERDetector"] += time.perf_counter() - t0
+            ner_targets.clear()
 
     t_scan0 = time.perf_counter()
     t_last_log = t_scan0
-    for i, (blob_sha, path) in enumerate(blobs, 1):
+    for i, (blob_sha, path, size) in enumerate(blobs, 1):
         # progress every 1000 blobs or 5 minutes: a 4.8k-commit history scans for hours and used to be silent
         now = time.perf_counter()
         if i % 1000 == 0 or now - t_last_log >= 300:
@@ -110,6 +145,12 @@ def run_history_blob_scan(
         # Skip known binary extensions
         if ext in rulepack.binary_deny_extensions or ext in rulepack.binary_allow_extensions:
             skipped_binary += 1
+            continue
+
+        # Skip oversized blobs from their size, before reading them: a 840 MB SQL dump used to be read whole into
+        # this process only to be skipped (the history rewrite still scrubs it, in bounded chunks — history_ops)
+        if size is not None and size > max_bytes:
+            skipped_large += 1
             continue
 
         result = subprocess.run(
@@ -128,7 +169,7 @@ def run_history_blob_scan(
             continue
 
         # Skip oversized blobs
-        if len(raw) > rulepack.max_file_mb * 1024 * 1024:
+        if len(raw) > max_bytes:
             skipped_large += 1
             continue
 
@@ -153,7 +194,8 @@ def run_history_blob_scan(
                 findings = detector.detect(target)
                 for f in findings:
                     f.compute_hash(ctx.salt)
-                all_findings.extend(findings)
+                    tally.add(f)
+                    report.write(f)
             except Exception as e:
                 logger.debug(
                     "Detector %s failed on blob %s: %s",
@@ -166,54 +208,48 @@ def run_history_blob_scan(
 
         if ner_detector is not None:
             ner_targets.append(target)
+            if len(ner_targets) >= NER_HISTORY_BATCH:
+                _ner_flush()
 
-    # NER batch pass — all blobs in one inference call
-    if ner_detector is not None and ner_targets:
-        logger.info("Running NER on %d history blobs...", len(ner_targets))
-        t0 = time.perf_counter()
-        try:
-            ner_findings = ner_detector.detect_batch(ner_targets)
-            for f in ner_findings:
-                f.compute_hash(ctx.salt)
-            all_findings.extend(ner_findings)
-        except Exception as e:
-            logger.warning("NER history blob scan failed: %s", e)
-        finally:
-            detector_times["NERDetector"] += time.perf_counter() - t0
+    # NER batch pass — the blobs not flushed yet (all of them, for a history below NER_HISTORY_BATCH text blobs)
+    if ner_detector is not None:
+        _ner_flush()
+        ner_spool.seek(0)
+        for line in ner_spool:
+            report.write_row(json.loads(line))
+        ner_spool.close()
+    report.close()
+    if report.omitted:
+        logger.warning("History blob scan '%s': %d findings, report capped at %d rows (RS_HISTORY_REPORT_MAX_ROWS); "
+                       "%d rows omitted, summary in %s", report_name, len(tally), report.max_rows, report.omitted,
+                       Path(report_name).stem + ".overflow.json")
 
     scan_key = report_name.removesuffix(".json")
     ctx.timings.setdefault("detectors", {})[scan_key] = {
         k: round(v, 3) for k, v in detector_times.items()
     }
     logger.debug(
-        "History blob scan '%s': %d findings  (skipped: %d binary, %d oversized)",
+        "History blob scan '%s': %d findings in %d groups  (skipped: %d binary, %d oversized)",
         report_name,
-        len(all_findings),
+        len(tally),
+        tally.group_count,
         skipped_binary,
         skipped_large,
     )
-
-    artifact_path = ctx.artifacts_dir / report_name
-    artifact_path.write_text(
-        json.dumps(
-            [f.to_report() for f in all_findings],
-            indent=2,
-            ensure_ascii=False,
-        ),
-        encoding="utf-8",
-    )
-    return all_findings
+    return tally
 
 
-def _collect_all_blobs(work_dir: Path) -> list[tuple[str, str]]:
-    """Return unique (blob_sha, path) pairs reachable from any ref.
+def _collect_all_blobs(work_dir: Path, with_sizes: bool = False) -> list[tuple]:
+    """Return unique (blob_sha, path) pairs reachable from any ref — (blob_sha, path, size) with ``with_sizes``.
 
     Uses a single git pipeline:
         git rev-list --objects --all
-        | git cat-file --batch-check='%(objecttype) %(objectname) %(rest)'
+        | git cat-file --batch-check='%(objecttype) %(objectname) %(objectsize) %(rest)'
 
     This is O(total_objects) and avoids one subprocess call per commit.
     Each unique blob is returned once, even if it appears in many commits.
+    The pipe is read line by line (a 1.2 M-blob history no longer holds the
+    whole listing as one buffer, its decoded copy and a list of lines at once).
     """
     rev_list = subprocess.Popen(
         ["git", "rev-list", "--objects", "--all"],
@@ -221,7 +257,7 @@ def _collect_all_blobs(work_dir: Path) -> list[tuple[str, str]]:
         cwd=str(work_dir),
     )
     cat_file = subprocess.Popen(
-        ["git", "cat-file", "--batch-check=%(objecttype) %(objectname) %(rest)"],
+        ["git", "cat-file", "--batch-check=%(objecttype) %(objectname) %(objectsize) %(rest)"],
         stdin=rev_list.stdout,
         stdout=subprocess.PIPE,
         cwd=str(work_dir),
@@ -230,20 +266,28 @@ def _collect_all_blobs(work_dir: Path) -> list[tuple[str, str]]:
     assert rev_list.stdout is not None
     rev_list.stdout.close()
 
-    output, _ = cat_file.communicate()
-    rev_list.wait()
-
     seen: set[str] = set()
-    blobs: list[tuple[str, str]] = []
+    blobs: list[tuple] = []
 
-    for line in output.decode("utf-8", errors="replace").splitlines():
-        # Format: "blob <sha> <path>" | "tree <sha> <path>" | "commit <sha>"
-        parts = line.split(" ", 2)
-        if len(parts) == 3 and parts[0] == "blob":
+    assert cat_file.stdout is not None
+    for raw_line in cat_file.stdout:
+        # Format: "blob <sha> <size> <path>" | "tree <sha> <size> <path>" | "commit <sha> <size>"
+        line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+        parts = line.split(" ", 3)
+        if len(parts) == 4 and parts[0] == "blob":
             blob_sha = parts[1]
-            path = parts[2].strip()
+            path = parts[3].strip()
             if path and blob_sha not in seen:
                 seen.add(blob_sha)
-                blobs.append((blob_sha, path))
+                if with_sizes:
+                    try:
+                        size: Optional[int] = int(parts[2])
+                    except ValueError:
+                        size = None
+                    blobs.append((blob_sha, path, size))
+                else:
+                    blobs.append((blob_sha, path))
+    cat_file.wait()
+    rev_list.wait()
 
     return blobs

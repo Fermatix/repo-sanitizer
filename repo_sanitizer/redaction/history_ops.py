@@ -20,13 +20,16 @@ Two distinct replacement modes:
 
 from __future__ import annotations
 
+import codecs
 import csv
 import hmac
 import io
 import ipaddress
 import json
 import logging
+import os
 import re
+import tempfile
 from fnmatch import fnmatch
 from pathlib import Path
 from typing import Callable, Optional, Union
@@ -139,11 +142,24 @@ def _decodes_as_text(data: bytes) -> bool:
     """True if ``data`` decodes as UTF-8 (a NUL is valid UTF-8, so a NUL-bearing
     source file passes; a real binary's invalid byte sequences fail). Tells a
     text-file-with-a-stray-NUL apart from a real binary in the blob callback."""
+    if len(data) <= _UTF8_CHECK_STEP:
+        try:
+            data.decode("utf-8")
+            return True
+        except UnicodeDecodeError:
+            return False
+    # same answer without a str of the whole blob (an 840 MB dump decoded whole is up to 3.4 GB of str)
+    dec = codecs.getincrementaldecoder("utf-8")("strict")
+    mv = memoryview(data)
     try:
-        data.decode("utf-8")
+        for i in range(0, len(data), _UTF8_CHECK_STEP):
+            dec.decode(mv[i:i + _UTF8_CHECK_STEP], final=i + _UTF8_CHECK_STEP >= len(data))
         return True
     except UnicodeDecodeError:
         return False
+
+
+_UTF8_CHECK_STEP = 16 * 1024 * 1024
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -324,6 +340,61 @@ def apply_brand_map_bytes(data: bytes, compiled: list[tuple[re.Pattern, str, boo
 
 
 # ──────────────────────────────────────────────────────────────────────────────
+# Oversized blobs: chunked scrub (2026-12-12)
+# ──────────────────────────────────────────────────────────────────────────────
+#
+# Every regex pass over a whole blob makes a full-size copy, the Cyrillic pass decodes it to a str of up to 4 bytes
+# per character, and a pass with millions of matches builds a list of millions of pieces: on an 840 MB SQL dump
+# (faa1d264) and a 753 MB / 13.7 M-line plugin log (f583d728) the filter-repo process was OOM-killed mid-rewrite
+# (git fast-import: "stream ends early", no Python traceback). A text blob above RS_SCRUB_CHUNK_MB (default 32 MB;
+# 0 = never chunk) is scrubbed in ~8 MB chunks instead: the SAME transforms, every byte, and the result is spooled
+# through an anonymous temp file in the repo's .git dir (RS_SCRUB_SPOOL_DIR overrides; not a tmpfs /tmp), so the
+# process holds about twice the blob size instead of many times it.
+#
+# Policy, documented in docs/troubleshooting.md of lord-of-the-repos:
+#   * a chunk ends right after a newline, never inside a line, unless one line runs longer than 4 chunks (a one-line
+#     minified dump): then the cut falls on a space / tab / , ; > or, failing that, a character boundary outside an
+#     identifier;
+#   * a cut point is skipped when any scrub pattern (secret / person literal forms, every PII byte regex, the Cyrillic
+#     str patterns, the URL / IP / data-URI patterns, the brand map) matches ACROSS it in a 64 KB window each side, so
+#     a multi-line match (a PEM key, `password =\n "…"`, a wrapped base64 data URI) stays in one chunk;
+#   * the encoding of the Cyrillic / brand passes is decided per chunk (a mixed utf-8 / cp1251 log gets each part
+#     decoded right); whether the blob is SVG and whether it is binary are decided once, on the whole blob;
+#   * blobs at or below the threshold take the unchanged whole-blob path, byte for byte.
+# A blob is never passed through unscrubbed because of its size.
+
+SCRUB_CHUNK_THRESHOLD_MB_DEFAULT = 32
+_SCRUB_CHUNK_TARGET = 8 * 1024 * 1024
+_CUT_GUARD = 64 * 1024
+_CUT_FALLBACK_SEPS = (b" ", b"\t", b"\r", b",", b";", b">")
+_WORDISH = frozenset(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_")
+_NON_WORD_B = re.compile(rb"[^A-Za-z0-9_]")
+
+
+def scrub_spool_dir() -> Optional[str]:
+    """Where the chunked scrub spools its output: ``RS_SCRUB_SPOOL_DIR``, else the ``.git`` dir of the cwd (the
+    filter-repo driver runs inside the repo being rewritten — on disk, unlike a tmpfs ``/tmp`` that would put the
+    spooled blob straight back into RAM), else the system temp dir. The file is anonymous (unlinked at once)."""
+    env = (os.environ.get("RS_SCRUB_SPOOL_DIR", "") or "").strip()
+    if env and os.path.isdir(env):
+        return env
+    git_dir = os.path.join(os.getcwd(), ".git")
+    return git_dir if os.path.isdir(git_dir) else None
+
+
+def scrub_chunk_threshold() -> int:
+    """Bytes above which a blob is scrubbed in chunks: ``RS_SCRUB_CHUNK_MB`` (default 32; ``0`` = never)."""
+    raw = (os.environ.get("RS_SCRUB_CHUNK_MB", "") or "").strip().lower()
+    if raw in ("0", "none", "off", "never"):
+        return 0
+    try:
+        mb = float(raw) if raw else SCRUB_CHUNK_THRESHOLD_MB_DEFAULT
+    except ValueError:
+        mb = SCRUB_CHUNK_THRESHOLD_MB_DEFAULT
+    return max(1, int(mb * 1024 * 1024))
+
+
+# ──────────────────────────────────────────────────────────────────────────────
 # Scrubber — the filter-repo callback bundle
 # ──────────────────────────────────────────────────────────────────────────────
 
@@ -388,7 +459,7 @@ class LiteralScrubber:
 
     The per-literal loop (one compiled regex ``.sub()`` per value per blob) is O(values × blobs × size): a repo
     whose history carries a legal-id dump produced 23k digit literals × 62k blobs ≈ 1.5 billion buffer scans
-    (Pass-1 at ~1 MB/hour, f1d76c04, 2026-09-04). A digit literal ``(?<!\d)V(?!\d)`` matches exactly a MAXIMAL
+    (Pass-1 at ~1 MB/hour, f1d76c04, 2026-09-04). A digit literal ``(?<!\\d)V(?!\\d)`` matches exactly a MAXIMAL
     digit run equal to V, and an identifier literal ``(?<![A-Za-z0-9_])V(?![A-Za-z0-9_])`` exactly a maximal
     identifier run equal to V — so one regex over the maximal runs plus a dict lookup is equivalent and O(size).
     Raw (non-identifier) forms stay exact byte replaces, longest first. Order raw → identifiers → digits keeps
@@ -551,6 +622,40 @@ class Scrubber:
         self._removed_paths: set[str] = set()      # every history path deleted by deny globs / denied extensions (capped)
         self._allow_suffixes = tuple(allow_suffixes or [])
 
+        # oversized blobs (see "Oversized blobs: chunked scrub" above)
+        self._chunk_threshold = scrub_chunk_threshold()
+        self._chunk_target = _SCRUB_CHUNK_TARGET
+        self._chunked = {"blobs": 0, "bytes": 0, "largest": 0, "chunks": 0, "cuts_moved": 0, "fallback_cuts": 0}
+        self._cut_ready = False
+        self._cut_byte_res: list[re.Pattern] = []
+        self._cut_str_res: list[re.Pattern] = []
+        self._cut_literals: list[bytes] = []
+
+    def _prepare_cut_patterns(self) -> None:
+        """Every pattern a chunk cut must not split (built lazily: only an oversized blob needs them)."""
+        if self._cut_ready:
+            return
+        self._cut_ready = True
+        byte_res: list[re.Pattern] = []
+        if self._email_re is not None:
+            byte_res.append(self._email_re)
+        byte_res += self._phone_res + self._url_endpoint_res + self._grouped_secret_res + self._raw_grouped_res
+        if self._secret_url_re is not None:
+            byte_res.append(self._secret_url_re)
+        byte_res += [rx for _n, rx in self._luhn_res] + [rx for _n, rx in self._other_pii]
+        if self._scrub_urls:
+            byte_res.append(self._url_re)
+        if self._scrub_public_ips:
+            byte_res += [self._ipv4_re, self._ipv6_re]
+        if self._blanker is not None:
+            from repo_sanitizer.redaction import blank_images
+            byte_res += [rx for rx in (getattr(blank_images, "_DATA_URI_IMG_RE", None),
+                                       getattr(blank_images, "_BARE_B64_IMG_RE", None)) if rx is not None]
+        self._cut_byte_res = byte_res
+        self._cut_str_res = [rx for _n, rx in self._decoded_pii_res] + [rx for rx, _r, _p in self._brands]
+        # identifier / digit literals never contain a newline or a separator; raw forms (PEM keys, URLs) can
+        self._cut_literals = [raw for raw, _m in self._secret_scrub.raw + self._person_scrub.raw]
+
     # ── author identity ──────────────────────────────────────────────────────
 
     def author_name(self, name: bytes) -> bytes:
@@ -561,7 +666,7 @@ class Scrubber:
 
     # ── content scrubbing ──────────────────────────────────────────────────────
 
-    def _scrub_nonbrand(self, data: bytes) -> bytes:
+    def _scrub_nonbrand(self, data: bytes, is_svg: Optional[bool] = None) -> bytes:
         """gitleaks secret literals → REDACTED_<hash>, NER person names →
         ANON_PER_<hash>, email → user_<hash>@example.invalid, phone → +0…, and the
         remaining PII/secret patterns to BUILD-SAFE placeholders (no brands).
@@ -579,7 +684,10 @@ class Scrubber:
 
         Secret/person literals are applied FIRST (identifier values word-boundaried,
         everything else exact bytes) so a secret which happens to contain an email/IP
-        substring is masked entirely."""
+        substring is masked entirely.
+
+        ``is_svg`` — the chunked path passes the decision made once on the whole blob
+        (a chunk past the first never starts with ``<svg``); None = decide on ``data``."""
         data = self._secret_scrub.apply(data)
         data = self._person_scrub.apply(data)
         if self._email_re is not None:
@@ -606,7 +714,8 @@ class Scrubber:
         for name, rx in self._luhn_res:
             data = rx.sub(lambda m, _n=name: self._mask_if_luhn(m, _n), data)
         # Remaining PII/secret patterns → identifier-safe token (no "[…]" marker).
-        is_svg = bool(self._svg_skip_names) and _looks_like_svg(data)
+        if is_svg is None:
+            is_svg = bool(self._svg_skip_names) and _looks_like_svg(data)
         for name, rx in self._other_pii:
             if is_svg and name in self._svg_skip_names:
                 continue
@@ -814,9 +923,146 @@ class Scrubber:
                 return white
         if b"\x00" in data[:8192] and not _decodes_as_text(data):
             return data
+        if self._chunk_threshold and len(data) > self._chunk_threshold:
+            try:
+                return self._scrub_chunked(data)        # oversized text blob: same transforms, bounded memory
+            except MemoryError:
+                raise
+            except Exception as e:  # noqa: BLE001 — never let a chunking bug ship a blob unscrubbed: the legacy blob
+                # callback swallows exceptions and keeps the ORIGINAL bytes, so fall back to the whole-blob scrub
+                logging.getLogger(__name__).warning("chunked scrub failed (%s: %s); whole-blob scrub of %d bytes",
+                                                    type(e).__name__, e, len(data))
+                self._chunked["failed"] = self._chunked.get("failed", 0) + 1
         if self._blanker is not None:
             data = self._blanker.blank_data_uris(data)      # rasters embedded as base64 data URIs in text (3a8089e9)
         return apply_brand_map_bytes(self._scrub_nonbrand(data), self._brands)
+
+    # ── oversized blobs ────────────────────────────────────────────────────────
+
+    def _scrub_chunked(self, data: bytes) -> bytes:
+        """``scrub_bytes`` for a text blob above the chunk threshold: the same transforms chunk by chunk (cuts from
+        ``_chunk_spans``), the output spooled through a temp file — about 2× the blob size in memory, not many times."""
+        self._prepare_cut_patterns()
+        is_svg = bool(self._svg_skip_names) and _looks_like_svg(data)
+        spans = self._chunk_spans(data)
+        with tempfile.TemporaryFile(dir=scrub_spool_dir()) as out:
+            for start, end in spans:
+                chunk = data[start:end]
+                if self._blanker is not None:
+                    chunk = self._blanker.blank_data_uris(chunk)
+                out.write(apply_brand_map_bytes(self._scrub_nonbrand(chunk, is_svg=is_svg), self._brands))
+                del chunk
+            out.seek(0)
+            result = out.read()
+        st = self._chunked
+        st["blobs"] += 1
+        st["bytes"] += len(data)
+        st["largest"] = max(st["largest"], len(data))
+        st["chunks"] += len(spans)
+        return result
+
+    def _chunk_spans(self, data: bytes) -> list[tuple[int, int]]:
+        """(start, end) chunks covering ``data`` exactly, each ending at a safe cut (``_safe_cut``)."""
+        n, target = len(data), self._chunk_target
+        spans: list[tuple[int, int]] = []
+        start = 0
+        while start < n:
+            if n - start <= target + target // 2:
+                spans.append((start, n))
+                break
+            cut = self._safe_cut(data, start + target, n)
+            if cut <= start:                    # defensive: never loop on a zero-length chunk
+                cut = n
+            spans.append((start, cut))
+            start = cut
+        return spans
+
+    def _safe_cut(self, data: bytes, pos: int, n: int) -> int:
+        """The first position at or after ``pos`` that is right after a newline and splits no scrub match; failing
+        that within 4 chunks (one giant line), a separator / character-boundary cut that splits no match."""
+        limit = min(n, pos + 4 * self._chunk_target)
+        p = pos
+        for _ in range(256):
+            nl = data.find(b"\n", p, limit)
+            if nl < 0:
+                break
+            cut = nl + 1
+            if cut >= n:
+                return n
+            end = self._straddle_end(data, cut)
+            if end is None:
+                return cut
+            self._chunked["cuts_moved"] += 1
+            p = max(end - 1, cut)
+        # one line longer than 4 chunks: cut on a separator, else on a character boundary outside an identifier
+        self._chunked["fallback_cuts"] += 1
+        p = pos
+        for _ in range(256):
+            if p >= n:
+                return n
+            seps = [i for i in (data.find(sep, p, min(n, p + _CUT_GUARD)) for sep in _CUT_FALLBACK_SEPS) if i >= 0]
+            cut = (min(seps) + 1) if seps else p
+            while cut < n and (data[cut] & 0xC0) == 0x80:       # never inside a UTF-8 sequence
+                cut += 1
+            if 0 < cut < n and data[cut - 1] in _WORDISH and data[cut] in _WORDISH:     # not inside an identifier:
+                m = _NON_WORD_B.search(data, cut, min(n, cut + 4096))               # move to its end (a run over
+                if m:                                                               # 4 KB — a base64 / hex blob —
+                    cut = m.start()                                                 # is cut where it is)
+            if cut >= n:
+                return n
+            end = self._straddle_end(data, cut)
+            if end is None:
+                return cut
+            self._chunked["cuts_moved"] += 1
+            p = max(end, cut + 1)
+        return min(n, p)
+
+    def _straddle_end(self, data: bytes, cut: int) -> Optional[int]:
+        """End (absolute) of a scrub-pattern match that crosses ``cut`` within ±64 KB, or None when nothing does."""
+        n = len(data)
+        lo, hi = max(0, cut - _CUT_GUARD), min(n, cut + _CUT_GUARD)
+        while lo < cut and (data[lo] & 0xC0) == 0x80:      # window edges on UTF-8 character boundaries, so the
+            lo += 1                                         # Cyrillic patterns see the window decoded right
+        while hi < n and (data[hi] & 0xC0) == 0x80:
+            hi += 1
+        window = data[lo:hi]
+        rel = cut - lo
+        for raw in self._cut_literals:
+            i = window.find(raw, max(0, rel - len(raw) + 1), rel - 1 + len(raw))
+            if i != -1:
+                return lo + i + len(raw)
+        for rx in self._cut_byte_res:
+            for m in rx.finditer(window):
+                if m.start() >= rel:
+                    break
+                if m.end() > rel:
+                    return lo + m.end()
+        if self._cut_str_res:
+            left, right = window[:rel], window[rel:]
+            try:
+                lt, rt = left.decode("utf-8"), right.decode("utf-8")
+                enc = "utf-8"
+            except UnicodeDecodeError:
+                lt, rt = left.decode("cp1251", "replace"), right.decode("cp1251", "replace")
+                enc = "cp1251"
+            text, srel = lt + rt, len(lt)
+            for rx in self._cut_str_res:
+                for m in rx.finditer(text):
+                    if m.start() >= srel:
+                        break
+                    if m.end() > srel:
+                        return cut + len(text[srel:m.end()].encode(enc, "replace"))
+        return None
+
+    def chunk_report(self) -> str:
+        """One line for the rewrite log: oversized text blobs scrubbed in chunks."""
+        st = self._chunked
+        if not st["blobs"] and not st.get("failed"):
+            return f"oversized_blobs: 0 text blob(s) above {self._chunk_threshold // (1024 * 1024)} MB (chunked scrub not needed)"
+        return (f"oversized_blobs: {st['blobs']} text blob(s) above {self._chunk_threshold // (1024 * 1024)} MB scrubbed in "
+                f"{st['chunks']} chunk(s) ({st['bytes'] // (1024 * 1024)} MB, largest {st['largest'] // (1024 * 1024)} MB; "
+                f"cuts moved off a match {st['cuts_moved']}, separator cuts {st['fallback_cuts']}"
+                + (f"; {st['failed']} fell back to the whole-blob scrub" if st.get("failed") else "") + ")")
 
     def blank_report(self) -> str:
         """One line for the rewrite log: how many raster image blobs became white placeholders."""

@@ -27,9 +27,9 @@ def _finding_summary(findings: list) -> str:
     """Format findings count with per-category breakdown."""
     if not findings:
         return "0 findings"
-    from collections import Counter
     from repo_sanitizer.detectors.base import Category
-    counts = Counter(f.category for f in findings)
+    from repo_sanitizer.finding_log import category_counts
+    counts = category_counts(findings)     # a FindingTally (history blob scan) counts by its groups
     parts = []
     for cat, label in [
         (Category.SECRET,            "secrets"),
