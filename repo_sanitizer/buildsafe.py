@@ -25,6 +25,7 @@ import json
 import math
 import os
 import re
+from typing import NamedTuple
 import xml.etree.ElementTree as ET
 from collections import Counter
 from pathlib import Path
@@ -72,6 +73,232 @@ def is_template(value: str) -> bool:
     """True if ``value`` contains a printf verb or an interpolation placeholder
     (so it is a code template that must not be masked)."""
     return bool(_TEMPLATE_RE.search(value))
+
+
+# A connection-string match stops at whitespace, so `jdbc:postgresql://{{ .Values.db_host }}:5432/x` (Helm / Jinja written with
+# spaces) arrives here as `jdbc:postgresql://{{`: no COMPLETE placeholder, is_template() said no and the `{{` was masked as the
+# host — the chart no longer rendered (1e0843dd, 6d767fdb). Shell forms `$HOST` / `$(DB_HOST)` had the same fate. Every
+# interpolation of a HOST, the last alternative being an opener that the match cut off:
+_HOST_INTERPOLATION_RE = re.compile(
+    r"\$?\{\{.*?\}\}|\$\{[^}]*\}|\$\([^)]*\)|\{\{.*?\}\}|\#\{[^}]*\}|\{[^{}]*\}|<[^>]*>|\$[A-Za-z_]\w*|%\([^)]*\)[sd]|%[-+0-9.]*[sdvq@]"
+    r"|\([^)]*\)|[${(<].*\Z", re.DOTALL)
+_HOST_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_."
+                        "абвгдеёжзийклмнопрстуфхцчшщъыьэюяАБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯ")
+# a domain in FRONT of an interpolation or inside its default (`db.client.ru.$X`, `${H:-db.client.ru}`) needs a real TLD:
+# `postgres.default.$DOMAIN`, `${V:latest.build}` are names of services and tags
+_KNOWN_TLDS = frozenset(
+    "com net org info biz io dev app pro online site store shop tech cloud ai me tv cc co digital agency studio group team media "
+    "space website club xyz moscow tatar москва онлайн сайт рф дети рус ru su by kz ua uz kg am ge az md lv lt ee fi se no dk de at "
+    "ch fr es pt it nl be pl cz sk hu ro bg gr tr il ae in cn jp kr hk sg id th vn au nz us ca mx br ar cl eu uk ie to "
+    "internal corp local lan intra intranet".split())
+_K8S_LABELS = frozenset({"svc", "pod", "default"})      # `pg.prod.svc.$DOMAIN` is a service address, not a domain
+# the customer part of these hosts IS the interpolation (`${BUCKET}.s3.amazonaws.com`): what is left names a public cloud
+_TEMPLATED_PROVIDERS = (
+    "amazonaws.com", "cloudfront.net", "googleapis.com", "appspot.com", "run.app", "cloudfunctions.net", "firebaseio.com",
+    "firebaseapp.com", "web.app", "windows.net", "azurewebsites.net", "azure.com", "mongodb.net", "yandexcloud.net",
+    "herokuapp.com", "vercel.app", "netlify.app", "github.io", "gitlab.io", "supabase.co", "myshopify.com", "atlassian.net",
+    "zendesk.com", "auth0.com", "okta.com", "bitrix24.ru", "bitrix24.com", "amocrm.ru", "digitaloceanspaces.com",
+    "svc.cluster.local", "cluster.local",
+)
+
+
+_VARIABLE_SLOT_RE = re.compile(r"(?:[A-Z_][A-Z0-9_]*|user|username|login|name|email|mail)\Z")
+
+
+def is_variable_slot(name: str) -> bool:
+    """`$DB_PASS@host`, `$login@host`: a variable. `US$ivan@client.ru` is a dollar sign and a person."""
+    return _VARIABLE_SLOT_RE.match(name) is not None
+
+
+def trim_host(host: str) -> str:
+    """``host`` without the punctuation of the sentence around the URL: a connection-string match runs to the next space or quote,
+    so `(postgres://localhost/…` fine, but `(amqp://%s:%s@…).` and `see redis://db.client.ru).` carry `).` into the host and the
+    mask swallowed it. A bracketed IPv6 literal keeps its `]`."""
+    return host if host.startswith("[") else host.rstrip(")]},;.")
+
+
+def _literal_domain(text: str, known_tld: bool) -> "tuple[int, int] | None":
+    """The domain ``text`` ends with, as offsets — None when there is none or it names a public cloud."""
+    i = len(text)
+    while i and text[i - 1] in _HOST_CHARS:
+        i -= 1
+    while i < len(text) and text[i] in "-_.":
+        i += 1
+    labels = text[i:].lower().split(".")
+    if len(labels) < 2 or not all(labels) or len(labels[-1]) < 2 or not labels[-1].isalpha():
+        return None
+    if known_tld and labels[-1] not in _KNOWN_TLDS and (len(labels) < 3 or labels[-1] in _K8S_LABELS):
+        return None         # three labels are a domain whatever the TLD (`db.client.solutions.$X`), two may be `postgres.staging`
+    dom = ".".join(labels)
+    return None if any(dom == p or dom.endswith("." + p) for p in _TEMPLATED_PROVIDERS) else (i, len(text))
+
+
+# a further member of a host list has the shape of a host: `abortConnect=false` after `redis://cache:6379,` is an option
+_LIST_MEMBER_RE = re.compile(r"(?:\[[0-9A-Fa-f:.]+\]|[\w.\-]+)(?::\d*)?[)\]};.]*\Z")
+
+
+def _authority_hosts(auth: str, members: bool = True) -> "tuple[list[tuple[int, int]], bool]":
+    """(offsets of every LITERAL host in a URL authority, is there an interpolation). Covers a replica set
+    (`db1.client.ru:27017,db2.client.ru:27017` — only the first member was masked before), the real domain around an
+    interpolation (`db-$ENV.client.ru`, `db.client.ru.$X`) and the default inside one (`${DB_HOST:-db.client.ru}`). What is only a
+    template, or names a public cloud (`${BUCKET}.s3.amazonaws.com`), is not in the list. ``members=False`` (http): a URL has one
+    host, what follows a comma is the next column or the rest of the sentence — unless it is a domain too."""
+    spans: list = []
+    tokens = [m.span() for m in _HOST_INTERPOLATION_RE.finditer(auth)]
+    pos = 0
+    for k in range(len(tokens) + 1):
+        a, b = tokens[k] if k < len(tokens) else (len(auth), len(auth))
+        off, pieces, cut = pos, auth[pos:a].split(","), False
+        if not members:         # `https://a.client.ru,b.client.ru`: bare domains go on, the first other word ends the URL
+            n = 1
+            while n < len(pieces) and _LIST_MEMBER_RE.match(pieces[n]) and _literal_domain(trim_host(pieces[n].partition(":")[0]), known_tld=True):
+                n += 1
+            pieces, cut = pieces[:n], n < len(pieces)
+        for i, piece in enumerate(pieces):
+            left = k > 0 and i == 0                                     # an interpolation right before this piece
+            right = k < len(tokens) and i == len(pieces) - 1 and not cut    # … right after it
+            if piece.startswith("["):
+                host = piece[:piece.find("]") + 1]      # no `]`: the pattern stopped inside an IPv6 literal, the URL-host pass has it whole
+            else:
+                host, colon, _port = piece.partition(":")
+                right = right and not colon
+                host = trim_host(host)
+            if not left and not right:
+                if any(c.isalnum() for c in host) and not (i and (host.isdigit() or not _LIST_MEMBER_RE.match(piece))):
+                    spans.append((off, off + len(host)))
+            else:
+                d = _literal_domain(host, known_tld=right)
+                if d:
+                    spans.append((off + d[0], off + d[1]))
+            off += len(piece) + 1
+        if cut:
+            break
+        m = _HOST_DEFAULT_RE.match(auth, a, b)
+        d = m and _literal_domain(m.group(2), known_tld=True)
+        if d:
+            spans.append((m.start(2) + d[0], m.start(2) + d[1]))
+        pos = b
+    return spans, bool(tokens)
+
+
+_HOST_DEFAULT_RE = re.compile(r"(\$\{[\w.]+:[-=?]?)([^\s:/{}]+)(?=[:}])")
+# An interpolation may hold spaces, `/` and `?` (`${isProd ? a : b}`): it is one piece of the authority. A password may hold `?`
+# or `#` (the second userinfo form), a port followed by a query may not be read as one (`shop.ru:80?mail=a@b`).
+# Possessive runs (`*+`): `${a}` can be read as one interpolation or letter by letter, and without them a URL of 25 interpolations
+# and no `@` took 2^25 steps.
+_ENDPOINT_PIECE = r"\$?\{\{[^{}\n]{0,200}\}\}|[$#]\{[^{}\n]{0,200}\}"
+_ENDPOINT_RE = re.compile(
+    r"(?:[A-Za-z][\w+.\-]*:)?[A-Za-z][\w+.\-]*://"
+    rf"(?:(?P<userinfo>(?:(?:{_ENDPOINT_PIECE}|[^/\s?#@])*+@)*(?:{_ENDPOINT_PIECE}|[^/\s?#@])*+|[^/@\s?#:]*:(?!\d+[?#,])[^/@\s]*)@)?"
+    rf"(?P<auth>(?:{_ENDPOINT_PIECE}|[^/\s?#])*+)")
+_NEXT_ENDPOINT_RE = re.compile(r"(?<=[,;|])(?=(?:[A-Za-z][\w+.\-]{0,40}:)?[A-Za-z][\w+.\-]{0,40}://)")
+
+
+class Endpoint(NamedTuple):
+    """One URL / connection string judged by part; every offset is into the string it was parsed from."""
+    start: int                      # where the authority begins (userinfo included)
+    host_start: int
+    hosts: "list[tuple[int, int]]"
+    secrets: "list[tuple[int, int]]"
+    templated: bool                 # an interpolation that is not just a %-escape inside the password
+    login: "tuple[int, int] | None"  # a literal login that is not a role: it may name a person or a company
+    login_leaks: bool               # … and has to go even when no host of the string is masked
+
+
+# logins of git hosts, registries and bots: they name a role, and CI scripts need them as they are
+_SERVICE_LOGINS = frozenset(
+    "admin api apikey app bot build ci ci-bot deploy deployer git github github-actions gitlab gitlab-ci-token guest login name oauth "
+    "oauth2 password pat root runner service test token user username x-access-token x-oauth-basic x-oauth-token x-token-auth _json_key "
+    "__token__ aws nexus jenkins postgres mysql mariadb mongo mongodb redis rabbitmq sa default".split())
+_MASKED_LOGIN_RE = re.compile(r"(?:user|REDACTED)_[0-9a-f]{12}\Z")
+
+
+def split_endpoints(value: str) -> "list[str]":
+    """`redis://a.ru:1,redis://b.ru:2` is ONE regex match and two endpoints."""
+    return _NEXT_ENDPOINT_RE.split(value)
+
+
+def parse_endpoint(value: str) -> "Endpoint | None":
+    """The scrubber and the detector both judge a connection string by THIS, so they cannot disagree on what is a leak."""
+    m = _ENDPOINT_RE.match(value)
+    if not m:
+        return None
+    u0, u1 = m.span("userinfo")
+    base = m.start("auth")
+    http = value[:4].lower() == "http"
+    hosts, interpolated = _authority_hosts(m.group("auth"), members=not http)
+    secrets = [(u0 + a, u0 + b) for a, b in userinfo_secrets(m.group("userinfo"))] if u0 >= 0 else []
+    rest, at = "", 0
+    for a, b in secrets:
+        rest, at = rest + value[at:a] + "x", b
+    if u0 >= 0 and _HOST_INTERPOLATION_RE.search((rest + value[at:max(at, u1)])[u0:]):       # `https://$USER:$PASS@host`, `{}:{}@`
+        interpolated = True
+    login = None
+    user = (m.group("userinfo") or "").partition(":")[0]
+    if user and re.fullmatch(r"[\w.+\-]+", user) and user.lower() not in _SERVICE_LOGINS \
+            and not _MASKED_LOGIN_RE.match(user) and not any(a == u0 for a, _b in secrets):
+        login = (u0, u0 + len(user))
+    return Endpoint(u0 if u0 >= 0 else base, base, [(base + a, base + b) for a, b in hosts], secrets,
+                    interpolated or not m.group("auth") or is_template(rest + value[at:]), login,
+                    # a database login has to match the POSTGRES_USER of the same compose file: alone it goes only when it reads
+                    # like a person (`ivan.petrov`)
+                    bool(login) and (http or "." in user))
+
+
+# a userinfo password that is nothing but placeholders: `%s`, `${PASS}`, `{{` (cut at a space), `<password>`, `{pass}`, `$DB_PASS`.
+# A bare `$name` counts only when it reads like a variable — `$tr0ngPass9` in a JSON / .env file is the password itself.
+_PASSWORD_PLACEHOLDER_RE = re.compile(
+    r"(?:%[#0\-\ +']?[0-9.*]*[sdvqrf@]|%\([^)]*\)[sdr]|\$\{[^}]*\}?|\$?\{\{.*|\{\w*\}|\$\([^)]*\)?|\#\{.*|<[A-Za-z_\- ]*>?|\*+"
+    r"|\$[A-Z_][A-Z0-9_]*|\$(?:[a-z]+_)*(?:db|user|my|mysql|pg|postgres|redis|mongo)?(?:[pP]ass(?:word|wd)?|pwd|[sS]ecret|[tT]oken)"
+    r"|)\Z", re.DOTALL)
+
+
+def _is_literal_secret(value: str) -> bool:
+    return not (_PASSWORD_PLACEHOLDER_RE.match(value) or value.startswith("REDACTED_") or _MASKED_LOGIN_RE.match(value))
+
+
+def _looks_like_token(user: str) -> bool:
+    """`https://0123456789abcdef@${SENTRY_HOST}/1`: a lone userinfo is a key, not a login. `deploy`, `oauth2`, `x-access-token` are logins."""
+    if len(user) < 12 or not re.fullmatch(r"[\w.~+=\-]+", user, re.ASCII) or not re.search("[A-Za-z]", user):
+        return False
+    return any(c.isdigit() for c in user) or (len(user) >= 20 and user.isalpha())
+
+
+def userinfo_secrets(userinfo: str) -> "list[tuple[int, int]]":
+    """Offsets of the LITERAL credentials in ``user:password`` / ``token`` — placeholders (`%s`, `${PASS}`, `{{`) are not.
+    ``postgres://app:s3cret@${HOST}/db`` is a template by its host, yet it carries a live password."""
+    user, sep, pwd = userinfo.partition(":")
+    out = []
+    if _looks_like_token(user) and _is_literal_secret(user):
+        out.append((0, len(user)))
+    if sep and _is_literal_secret(pwd):
+        out.append((len(user) + 1, len(userinfo)))
+    return out
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Unity serialized object ids (numeric PII detectors must leave them alone)
+# ──────────────────────────────────────────────────────────────────────────────
+# Scenes, prefabs, assets and .meta files address objects by number: `{fileID: 4000012345678905}`, `--- !u!4 &4000012345678905`,
+# `timeCreated: 1533829834`. A 16-digit Transform id always starts with its class id 4 (= the Visa prefix) and one in ten passes
+# Luhn; a 10-digit one is a checksum-valid ИНН one time in eleven. Masked, the reference no longer resolves: 22k–112k markers per
+# project at HEAD, every scene and prefab broken (cb3bc525, 980c34f2, 93e29dfa, dba729aa). Key-scoped on purpose: the same
+# number anywhere else in the file (a phone in `m_Text`, a card in a JSON asset) is still masked.
+_UNITY_ID_CTX = (r"(?:(?<![A-Za-z0-9_])(?:fileID|internalID|m_FileID|m_PathID|m_LocalIdent(?:if|f)ierInFile)(?:\\?[\"'])?[ \t]*:[ \t]*-?"
+                 r"|--- !u!\d{1,10} &-?|(?:\A|\n)timeCreated:[ \t]*)\Z")
+_UNITY_ID_CTX_S = re.compile(_UNITY_ID_CTX)
+_UNITY_ID_CTX_B = re.compile(_UNITY_ID_CTX.encode("ascii"))
+_UNITY_ID_WINDOW = 48
+
+
+def in_unity_id_context(text, start: int) -> bool:
+    """True if the DIGITS at ``start`` of ``text`` (str or bytes) are a Unity object id / creation time. Anything that does not
+    start with a digit — a token, a JWT, `+7…` — is never an id, whatever key it sits under."""
+    if not text[start:start + 1].isdigit():
+        return False
+    pre = text[max(0, start - _UNITY_ID_WINDOW):start]
+    rx = _UNITY_ID_CTX_B if isinstance(pre, (bytes, bytearray)) else _UNITY_ID_CTX_S
+    return rx.search(pre) is not None
 
 
 # ──────────────────────────────────────────────────────────────────────────────

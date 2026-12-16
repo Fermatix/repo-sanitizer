@@ -278,7 +278,7 @@ class SecretsDetector(Detector):
             end_col = item.get("EndColumn", 0)
             offset_start = _find_offset(target.content, start_line, start_col)
             offset_end = _find_offset(target.content, end_line, end_col)
-            if looks_like_code_expression(secret, target.content[offset_end:offset_end + 1]):
+            if looks_like_code_expression(secret, target.content[offset_end:offset_end + 1]) or is_public_chain_constant(secret, item.get("Match", "")):
                 continue
             if self._in_zones(target, offset_start, offset_end):
                 findings.append(
@@ -306,6 +306,21 @@ _IDENT_PATH = re.compile(r"^[a-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+$")
 _IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*$")
 
 
+# `contract NFT is AccessControl, ERC721Holder {`: gitleaks reads "Access…, " as a key name. Names of public token standards and their
+# OpenZeppelin classes never are a credential, and the literal replace took them out of every import (41f0a795)
+_TOKEN_STANDARD = re.compile(r"^I?(?:ERC|EIP|BEP|TRC)-?\d{1,5}[A-Za-z]*$")
+_KEY_HASH = re.compile(r"key_?hash[\"'\]]*\s*[:=]\s*[\"']?\Z", re.IGNORECASE)
+
+
+def is_public_chain_constant(secret: str, match: str = "") -> bool:
+    """A Chainlink VRF key hash (`bytes32 KeyHash = 0x…`) is published by the oracle; as a bare marker it does not compile."""
+    s = (secret or "").strip()
+    if _TOKEN_STANDARD.match(s):
+        return True
+    # only the value assigned to the key hash itself: a wallet's private key has the same 64 digits
+    return bool(re.fullmatch(r"0x[0-9a-fA-F]{64}", s) and s in (match or "") and _KEY_HASH.search(match[:match.index(s)]))
+
+
 def looks_like_code_expression(secret: str, following: str = "") -> bool:
     """A gitleaks generic-api-key hit whose VALUE is source code, not a credential: a dotted attribute path off a
     lowercase object (`api_key = settings.WEBDEV_SDK_API_KEY`, `password = os.environ.get`) or an identifier immediately
@@ -313,6 +328,8 @@ def looks_like_code_expression(secret: str, following: str = "") -> bool:
     stamped REDACTED_<hash> over that identifier in EVERY file that used it — a build break (a call name and a settings
     attribute vanished), not a leak. A real token has digits and mixed case: a value with 4+ digits is never code."""
     s = (secret or "").strip()
+    if _TOKEN_STANDARD.match(s):
+        return True
     if not s or sum(ch.isdigit() for ch in s) >= 4:
         return False
     if _IDENT_PATH.match(s):

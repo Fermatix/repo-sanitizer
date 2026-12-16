@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import repo_sanitizer
-from repo_sanitizer.detectors.secrets import looks_like_code_expression
+from repo_sanitizer.detectors.secrets import is_public_chain_constant, looks_like_code_expression
 from repo_sanitizer.context import RunContext
 from repo_sanitizer.detectors.secrets import (
     _read_gitleaks_report,
@@ -163,7 +163,7 @@ def _gitleaks_secret_values(args: list[str], cwd: str, timeout: int | None = Non
             items = _read_gitleaks_report(Path(report), context="history collection")
         except RuntimeError:
             return [], False
-        return [it.get("Secret", "") for it in items if it.get("Secret")], True
+        return [it["Secret"] for it in items if it.get("Secret") and not is_public_chain_constant(it["Secret"], it.get("Match", ""))], True
 
 
 def _collect_secret_literals(ctx: RunContext) -> list[str]:
@@ -401,7 +401,7 @@ def run_history_secret_gate(ctx: RunContext) -> list:
     findings: list = []
     for it in items:
         secret = it.get("Secret", "")
-        if not secret:
+        if not secret or is_public_chain_constant(secret, it.get("Match", "")):     # left by the collection pass on purpose
             continue
         f = Finding(
             detector="SecretsDetector",

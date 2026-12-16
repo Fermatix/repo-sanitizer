@@ -40,15 +40,21 @@ from typing import Callable, Optional, Union
 from repo_sanitizer.buildsafe import (
     doc_ipv4,
     doc_ipv6,
+    in_unity_id_context,
     in_version_context,
     is_identifier,
     is_template,
+    is_variable_slot,
     luhn_ok,
+    parse_endpoint,
+    split_endpoints,
 )
 from repo_sanitizer.detectors.endpoint import (
     IPV4_PATTERN,
     IPV6_PATTERN,
     URL_HOST_PATTERN,
+    URL_INTERPOLATION,
+    URL_TEMPLATED_HOST_PATTERN,
     _is_kept_url_host,
     _is_public_ip,
 )
@@ -91,6 +97,7 @@ _GROUPED_SECRET_NAMES = frozenset({
     "gcp_private_key_id", "gcp_client_id",   # service-account JSON ids next to an already-redacted key (339c3e2a)
     "cli_password",               # sshpass -p / --password= / PGPASSWORD= on a command line (3a3e4a62)
     "oauth_client_id",            # client / app id in clear next to its redacted secret (6ad46232)
+    "rpc_node_key",               # https://<node provider>/v3/<key> of a blockchain project (e0980841)
     "braintree_credentials",      # Braintree private / public key / merchant id: bare alphanumerics (9240a8d2)
 })
 #  * wp_salt (WordPress define('AUTH_KEY', '…') key/salt block, rulepack 1.5.25) → value only, like the grouped
@@ -108,15 +115,11 @@ _LUHN_NAMES = frozenset({"credit_card"})
 # "REDACTED_<NAME>_<hash>" (letters/digits/underscore only — a valid bare YAML
 # scalar / JSON-string content), never a "[name:hash]" bracket marker.
 
-# scheme://[userinfo@]host[:port][/path…]. Group "scheme" keeps an optional
-# subscheme prefix so jdbc:postgresql:// and postgres:// both reconstruct; the
-# host runs up to the first :/?#, userinfo is dropped (credentials gone).
-_SCHEME_AUTHORITY_RE = re.compile(
-    rb"^(?P<scheme>(?:[A-Za-z][\w+.\-]*:)?[A-Za-z][\w+.\-]*://)"
-    rb"(?:(?P<userinfo>[^/@\s]*)@)?"
-    rb"(?P<host>\[[0-9A-Fa-f:.]+\]|[^/:\s?#]+)",
-    re.IGNORECASE,
-)
+# A connection string / URL is taken apart by buildsafe.parse_endpoint (userinfo, every literal host, interpolations).
+
+
+_PRINTF_VERB_RE = re.compile(rb"%[-+0-9.]*[sdvq]\Z")
+_URL_INTERPOLATION_B_RE = re.compile(URL_INTERPOLATION.encode())
 
 
 def hash12(salt: bytes, value: bytes, length: int = 12) -> str:
@@ -400,6 +403,12 @@ def scrub_chunk_threshold() -> int:
 
 _PHONE_NAMES = ("phone_e164", "phone_ru", "phone")
 _PHONE_MASK = b"+0000000000"
+_PHONE_MASK_INT = "10000000000"           # an unquoted 11-digit number: a valid integer that no phone pattern matches again
+_PHONE_KEYED_NAMES = frozenset({"phone_ru_keyed"})
+# grouped patterns whose source is NOT ASCII (`(?:phone|tel|телефон)…(\d{11})`) run on the decoded text, where the whole match
+# used to be replaced: `phone: '79991234567'` became `REDACTED_PHONE_RU_KEYED_…'` — the key and the opening quote were gone and the
+# file no longer parsed (c7d01b7b: five TypeScript lines at HEAD)
+_DECODED_GROUPED = _GROUPED_SECRET_NAMES | _RAW_GROUPED_NAMES
 
 
 def _literal_repl(salt: bytes, values, prefix: str) -> list[tuple[object, bytes]]:
@@ -495,7 +504,11 @@ class LiteralScrubber:
             data = _WORD_RUN.sub(lambda m: idents.get(m.group(0), m.group(0)), data)
         if self.digits:
             digits = self.digits
-            data = _DIGIT_RUN.sub(lambda m: digits.get(m.group(0), m.group(0)), data)
+
+            def _digit(m):
+                mask = digits.get(m.group(0))
+                return m.group(0) if mask is None or in_unity_id_context(m.string, m.start()) else mask
+            data = _DIGIT_RUN.sub(_digit, data)
         return data
 
 
@@ -547,6 +560,7 @@ class Scrubber:
         self._scrub_urls = bool(scrub_urls)
         if self._scrub_urls:
             self._url_re = re.compile(URL_HOST_PATTERN.pattern.encode(), re.IGNORECASE)
+            self._url_tpl_re = re.compile(URL_TEMPLATED_HOST_PATTERN.pattern.encode(), re.IGNORECASE)
 
         # PII/secret patterns compiled as BYTE regexes (applied to raw blob bytes),
         # routed by NAME so each produces a build-SAFE replacement (see the
@@ -555,6 +569,7 @@ class Scrubber:
         self._phone_res: list[re.Pattern] = []
         self._url_endpoint_res: list[re.Pattern] = []           # host-mask, template-skip
         self._grouped_secret_res: list[re.Pattern] = []         # mask group(1) only
+        self._rpc_key_res: list[re.Pattern] = []                # … before the hosts are masked
         self._raw_grouped_res: list[re.Pattern] = []            # mask group(1) only, no template check (wp_salt)
         self._secret_url_re: Optional[re.Pattern] = None        # keep "?name=", mask value
         self._luhn_res: list[tuple[bytes, re.Pattern]] = []     # mask only if Luhn-valid
@@ -593,7 +608,7 @@ class Scrubber:
             elif name == "secret_url_param":
                 self._secret_url_re = rx
             elif name in _GROUPED_SECRET_NAMES:
-                self._grouped_secret_res.append(rx)
+                (self._rpc_key_res if name == "rpc_node_key" else self._grouped_secret_res).append(rx)
             elif name in _RAW_GROUPED_NAMES:
                 self._raw_grouped_res.append(rx)
             elif name in _LUHN_NAMES:
@@ -639,12 +654,12 @@ class Scrubber:
         byte_res: list[re.Pattern] = []
         if self._email_re is not None:
             byte_res.append(self._email_re)
-        byte_res += self._phone_res + self._url_endpoint_res + self._grouped_secret_res + self._raw_grouped_res
+        byte_res += self._phone_res + self._rpc_key_res + self._url_endpoint_res + self._grouped_secret_res + self._raw_grouped_res
         if self._secret_url_re is not None:
             byte_res.append(self._secret_url_re)
         byte_res += [rx for _n, rx in self._luhn_res] + [rx for _n, rx in self._other_pii]
         if self._scrub_urls:
-            byte_res.append(self._url_re)
+            byte_res += [self._url_re, self._url_tpl_re]
         if self._scrub_public_ips:
             byte_res += [self._ipv4_re, self._ipv6_re]
         if self._blanker is not None:
@@ -690,16 +705,18 @@ class Scrubber:
         (a chunk past the first never starts with ``<svg``); None = decide on ``data``."""
         data = self._secret_scrub.apply(data)
         data = self._person_scrub.apply(data)
-        if self._email_re is not None:
-            data = self._email_re.sub(
-                lambda m: b"user_" + hash12(self.salt, m.group()).encode() + b"@example.invalid",
-                data,
-            )
-        for rx in self._phone_res:
-            data = rx.sub(_PHONE_MASK, data)
-        # Connection-string / URL endpoints: host-only mask, template-skip.
+        for rx in self._rpc_key_res:                # recognised by the provider's host, which the next step masks
+            data = rx.sub(self._mask_grouped, data)
+        # Connection-string / URL endpoints: host-only mask, placeholders stay. BEFORE the e-mail pass: `%s@db7.client.ru` inside
+        # `mongodb://%s:%s@db7.client.ru/%s` is an "address" to it, and the format slot was gone with the host.
         for rx in self._url_endpoint_res:
             data = rx.sub(self._mask_endpoint_url_match, data)
+        if self._scrub_urls and b"@" in data:       # `https://%s:%s@github.com/…`: no endpoint pattern matches a public host
+            data = self._url_re.sub(self._mask_url_with_templated_userinfo, data)
+        if self._email_re is not None:
+            data = self._email_re.sub(self._mask_email, data)
+        for rx in self._phone_res:
+            data = rx.sub(lambda m: m.group() if in_unity_id_context(m.string, m.start()) else _PHONE_MASK, data)
         # Grouped secrets (apiKey="VALUE"): mask the captured value group only.
         for rx in self._grouped_secret_res:
             data = rx.sub(self._mask_grouped, data)
@@ -720,8 +737,8 @@ class Scrubber:
             if is_svg and name in self._svg_skip_names:
                 continue
             data = rx.sub(
-                lambda m, _n=name: b"REDACTED_" + _n.upper() + b"_"
-                + hash12(self.salt, m.group()[:64]).encode(),
+                lambda m, _n=name: m.group() if in_unity_id_context(m.string, m.start())
+                else b"REDACTED_" + _n.upper() + b"_" + hash12(self.salt, m.group()[:64]).encode(),
                 data,
             )
         # Cyrillic PII (fio_ru / ogrn_ru / kpp_ru / inn_ru): byte regexes cannot
@@ -735,9 +752,12 @@ class Scrubber:
                 except UnicodeDecodeError:
                     continue
                 for name, rx in self._decoded_pii_res:
+                    if name in _DECODED_GROUPED:
+                        text = rx.sub(lambda m, _n=name: self._mask_grouped_text(m, _n), text)
+                        continue
                     text = rx.sub(
-                        lambda m, _n=name: "REDACTED_" + _n.upper() + "_"
-                        + _hash12s(self.salt, m.group()[:64]),
+                        lambda m, _n=name: m.group() if in_unity_id_context(m.string, m.start())
+                        else "REDACTED_" + _n.upper() + "_" + _hash12s(self.salt, m.group()[:64]),
                         text,
                     )
                 data = text.encode(enc, errors="replace")
@@ -759,33 +779,58 @@ class Scrubber:
         untouched (it carries no real host; masking it orphans the args). A kept
         host (localhost / private IP / generic service name / allowlisted) with NO
         credentials is left as-is; credentials (userinfo) are always dropped."""
-        try:
-            s = raw.decode("utf-8")
-        except UnicodeDecodeError:
-            try:
-                s = raw.decode("cp1251")
-            except UnicodeDecodeError:
+        return "".join(map(self._mask_one_endpoint, split_endpoints(raw.decode("utf-8", "surrogateescape")))).encode(
+            "utf-8", "surrogateescape")
+
+    def _mask_one_endpoint(self, s: str) -> str:
+        """With an interpolation anywhere the string is judged by part: the placeholders stay (their args would be orphaned),
+        a literal credential (``postgres://app:s3cret@${HOST}/db``) and every real, not kept host
+        (``mongodb://%s:%s@db.client.ru/%s``, ``db-$ENV.client.ru``) are masked. Without one the userinfo goes as a whole."""
+        ep = parse_endpoint(s)
+        if ep is None:
+            return s
+        keep = [_is_kept_url_host(s[a:b].strip("[]"), self._keep) for a, b in ep.hosts]
+        drop_userinfo = not ep.templated and ep.start != ep.host_start and bool(ep.hosts)
+        if drop_userinfo:
+            keep[0] = False
+        edits = [(a, b, self._hash_str(s[a:b]) + ".example.invalid") for (a, b), k in zip(ep.hosts, keep) if not k]
+        if drop_userinfo:
+            edits.append((ep.start, ep.host_start, ""))
+        else:
+            edits += [(a, b, "REDACTED_" + self._hash_str(s[a:b])) for a, b in ep.secrets]
+            if ep.login and (ep.login_leaks or not all(keep)):
+                edits.append((*ep.login, "user_" + self._hash_str(s[slice(*ep.login)])))
+        out, at = [], 0
+        for a, b, new in sorted(edits):
+            out += [s[at:a], new]
+            at = b
+        return "".join(out) + s[at:]
+
+    def _mask_email(self, m: "re.Match[bytes]") -> bytes:
+        """`%s@mail.client.ru`, `ssh $USER@host.client.ru`, `$DB_USER:$DB_PASS@db.example.com`: the slot stays (its argument would be
+        orphaned), the domain goes unless it is public."""
+        raw = m.group()
+        local, _at, domain = raw.rpartition(b"@")
+        if _PRINTF_VERB_RE.match(local) or (m.string[m.start() - 1:m.start()] == b"$" and is_variable_slot(local.decode("ascii", "replace"))):
+            if _is_kept_url_host(domain.decode("utf-8", "replace"), self._keep):
                 return raw
-        if is_template(s):
-            return raw
-        m = _SCHEME_AUTHORITY_RE.match(raw)
-        if not m:
-            return raw
-        host = m.group("host")
-        try:
-            host_str = host.decode("utf-8").strip("[]")
-        except UnicodeDecodeError:
-            host_str = None
-        if not m.group("userinfo") and host_str is not None and _is_kept_url_host(host_str, self._keep):
-            return raw
-        host_mask = hash12(self.salt, host).encode() + b".example.invalid"
-        return m.group("scheme") + host_mask + raw[m.end("host"):]
+            return local + b"@" + hash12(self.salt, domain).encode() + b".example.invalid"
+        return b"user_" + hash12(self.salt, raw).encode() + b"@example.invalid"
+
+    def _mask_url_with_templated_userinfo(self, m: "re.Match[bytes]") -> bytes:
+        """`https://x-access-token:${{ secrets.T }}@github.com` stays as it is, `https://$USER:$PASS@git.client.ru` loses its host."""
+        if m.group(2) and _URL_INTERPOLATION_B_RE.search(m.group(2)):
+            return self._mask_endpoint_url(m.group(0))
+        return m.group(0)
+
+    def _hash_str(self, value: str) -> str:
+        return hash12(self.salt, value.encode("utf-8", "surrogateescape"))
 
     def _mask_if_luhn(self, m: "re.Match[bytes]", name: bytes) -> bytes:
         """Mask a card-shaped match only if its digits pass Luhn; otherwise leave it
         (numeric DATA, not a card)."""
         raw = m.group()
-        if luhn_ok(raw.decode("ascii", "ignore")):
+        if luhn_ok(raw.decode("ascii", "ignore")) and not in_unity_id_context(m.string, m.start()):
             return b"REDACTED_" + name.upper() + b"_" + hash12(self.salt, raw[:64]).encode()
         return raw
 
@@ -806,6 +851,20 @@ class Scrubber:
                 pass
         s, e = m.start(1) - m.start(0), m.end(1) - m.start(0)
         return whole[:s] + b"REDACTED_" + hash12(self.salt, val).encode() + whole[e:]
+
+    def _mask_grouped_text(self, m: "re.Match[str]", name: str) -> str:
+        """The str-mode twin of ``_mask_grouped``: only group 1 is replaced. A keyed phone takes the phone mask, and an
+        UNQUOTED one a plain integer, so a JSON / TypeScript / SQL number stays a number."""
+        whole = m.group(0)
+        if m.lastindex is None or m.group(1) is None:
+            return whole
+        s, e = m.start(1) - m.start(0), m.end(1) - m.start(0)
+        if name in _PHONE_KEYED_NAMES:
+            quoted = s > 0 and whole[s - 1] in "\"'"
+            mask = _PHONE_MASK.decode() if quoted or m.group(1).startswith("+") else _PHONE_MASK_INT
+        else:
+            mask = "REDACTED_" + _hash12s(self.salt, m.group(1))
+        return whole[:s] + mask + whole[e:]
 
     def _mask_url_param(self, m: "re.Match[bytes]") -> bytes:
         """Keep the "?name="/"&name=" prefix of a secret-bearing URL parameter and
@@ -834,6 +893,8 @@ class Scrubber:
         non-ASCII IDN host) is masked, not passed through."""
         def _repl(m: "re.Match[bytes]") -> bytes:
             scheme, userinfo, host = m.group(1), m.group(2), m.group(3)
+            if userinfo and _URL_INTERPOLATION_B_RE.search(userinfo):
+                return self._mask_endpoint_url(m.group(0))
             try:
                 host_str = host.decode("utf-8")
             except UnicodeDecodeError:
@@ -842,7 +903,9 @@ class Scrubber:
                 return m.group(0)
             return scheme + hash12(self.salt, host).encode() + b".example.invalid"
 
-        return self._url_re.sub(_repl, data)
+        data = self._url_re.sub(_repl, data)
+        # `https://${TENANT}.client.ru/api`: the pattern above stops at a template host, and its real domain shipped
+        return self._url_tpl_re.sub(self._mask_endpoint_url_match, data)
 
     def _scrub_public_ip_bytes(self, data: bytes) -> bytes:
         """Mask globally-routable IPv4/IPv6 literals (deployment fingerprints) with

@@ -98,6 +98,25 @@ def build_detectors(
     return detectors
 
 
+_FONT_EXTS = frozenset({".otf", ".ttf", ".ttc", ".woff", ".woff2", ".eot"})
+_FONT_MAGIC = (b"OTTO", b"\x00\x01\x00\x00", b"true", b"ttcf", b"wOFF", b"wOF2")
+
+
+def is_font_file(path: Path) -> bool:
+    """A font by extension AND content (an .eot carries its magic ``LP`` at offset 34). Four 4 MB .otf files decoded as text held
+    one Pass-1 for 2.5 h per tree scan (5abdb99a): glyph tables are one "identifier" of 400k characters. The history scan and
+    the rewrite never read fonts either; their name tables are still swept for mapped names (final_sweep, `bin`)."""
+    ext = path.suffix.lower()
+    if ext not in _FONT_EXTS:
+        return False
+    try:
+        with open(path, "rb") as f:
+            head = f.read(36)
+    except OSError:
+        return False
+    return head[34:36] == b"LP" if ext == ".eot" else head.startswith(_FONT_MAGIC)
+
+
 def _warn_missing_grammars(rulepack: Rulepack) -> None:
     """Log warnings for grammar packages not installed; called once before scan."""
     statuses = check_grammar_packages(rulepack.extractor)
@@ -169,12 +188,18 @@ def run_scan(
             except Exception as e:
                 logger.warning("gitleaks tree prescan failed (per-file fallback): %s", e)
 
-    for item in ctx.inventory:
-        if item.action != FileAction.SCAN:
-            continue
-
+    t_scan0 = t_last_log = time.perf_counter()
+    fonts_skipped = 0
+    for n_done, item in enumerate(i for i in ctx.inventory if i.action == FileAction.SCAN):
         file_path = ctx.work_dir / item.path
         if not file_path.exists():
+            continue
+        now = time.perf_counter()
+        if now - t_last_log >= 300:             # a silent half hour reads as a stall to whoever watches the log
+            t_last_log = now
+            logger.info("tree scan: %d/%d files, %dm elapsed, now %s", n_done, len(scan_paths), int((now - t_scan0) // 60), item.path)
+        if is_font_file(file_path):
+            fonts_skipped += 1
             continue
 
         try:
@@ -271,6 +296,8 @@ def run_scan(
         all_findings.extend(path_findings)
         detector_times["BrandPathDetector"] += time.perf_counter() - t0
 
+    if fonts_skipped:
+        logger.info("tree scan: %d font file(s) not read as text", fonts_skipped)
     _log_extractor_summary(ts_files, fallback_files)
     scan_key = report_name.removesuffix(".json")
     ctx.timings.setdefault("detectors", {})[scan_key] = {

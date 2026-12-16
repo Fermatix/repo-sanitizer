@@ -26,6 +26,7 @@ from repo_sanitizer.detectors.base import (
     Finding,
     ScanTarget,
     Severity,
+    line_at,
 )
 
 logger = logging.getLogger(__name__)
@@ -95,7 +96,7 @@ class NatashaNERDetector(Detector):
                 continue
             start = base + span.start
             end = base + span.stop
-            line = target.content[:start].count("\n") + 1
+            line = line_at(target.content, start)
             findings.append(
                 Finding(
                     detector="NERDetector",  # reuse → existing PER collection + ANON_PER mask

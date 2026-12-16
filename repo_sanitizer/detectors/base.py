@@ -1,11 +1,39 @@
 from __future__ import annotations
 
+import bisect
 import hmac
+import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 from typing import Optional
+
+
+# ── line numbers ────────────────────────────────────────────────────────────────────────────────────────────────
+# Every detector used `content[:start].count("\n") + 1` per match: a slice copy plus a scan of everything before the
+# match, i.e. O(len × matches) per blob. On a history with large Cyrillic (UCS-2) texts full of matches the Pass-1
+# history blob scan crawled at ~30 blobs/min (8d69835f: 3 % of 1.17 M blobs after 19 h, ~87 % of samples in
+# str.count, ~10 % in the slice copies). line_at() returns the same number: the first call for a text counts
+# without copying, the second builds that text's newline offsets once, later calls are a bisect.
+_NL = re.compile("\n")
+_LINES: tuple | None = None   # (text, sorted newline offsets or None) of the last text asked about
+
+
+def line_at(text: str, pos: int) -> int:
+    """1-based line of offset `pos` in `text`; identical to `text[:pos].count("\n") + 1`."""
+    global _LINES
+    if pos < 0 or pos > len(text):
+        return text[:pos].count("\n") + 1
+    cache = _LINES
+    if cache is None or cache[0] is not text:
+        _LINES = (text, None)
+        return text.count("\n", 0, pos) + 1
+    nl = cache[1]
+    if nl is None:
+        nl = [m.start() for m in _NL.finditer(text)]
+        _LINES = (text, nl)
+    return bisect.bisect_left(nl, pos) + 1
 
 
 class Severity(str, Enum):

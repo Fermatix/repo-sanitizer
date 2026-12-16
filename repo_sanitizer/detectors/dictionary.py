@@ -8,6 +8,7 @@ from repo_sanitizer.detectors.base import (
     Finding,
     ScanTarget,
     Severity,
+    line_at,
 )
 
 
@@ -53,7 +54,7 @@ class DictionaryDetector(Detector):
             if not self._in_zones(target, start, end):
                 continue
             original = target.content[start:end]
-            line = target.content[:start].count("\n") + 1
+            line = line_at(target.content, start)
             findings.append(
                 Finding(
                     detector="DictionaryDetector",

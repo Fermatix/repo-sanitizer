@@ -3,13 +3,14 @@ from __future__ import annotations
 import ipaddress
 import re
 
-from repo_sanitizer.buildsafe import in_svg_path_data, in_version_context
+from repo_sanitizer.buildsafe import in_svg_path_data, in_version_context, parse_endpoint
 from repo_sanitizer.detectors.base import (
     Category,
     Detector,
     Finding,
     ScanTarget,
     Severity,
+    line_at,
 )
 
 INTERNAL_TLDS = (".internal", ".corp", ".local", ".lan", ".intra")
@@ -75,6 +76,14 @@ DOMAIN_PATTERN = re.compile(
     r"+(?:[a-zA-Z]{2,})\b"
 )
 
+# one interpolation inside a URL; `${{ secrets.TOKEN }}` and `${a ? 'b/' : c}` hold spaces and slashes
+URL_INTERPOLATION = (r"(?:\$?\{\{[^{}\n]{0,200}\}\}|\$\{[^{}\n]{0,200}\}|\#\{[^{}\n]{0,200}\}|\$\([^()\n]{0,80}\)|\{[^{}\s\"']{0,80}\}"
+                     r"|\$[A-Za-z_]\w*|%[sd])")
+# possessive: `${a}` also matches letter by letter, and a URL of many interpolations without an `@` would backtrack through 2^n readings
+_URL_USERINFO = r"(?:\$?\{\{[^{}\n]{0,200}\}\}|[$#]\{[^{}\n]{0,200}\}|[^/@\s\"'<>])*+"
+_URL_USERINFO_NO_QUERY = r"(?:\$?\{\{[^{}\n]{0,200}\}\}|[$#]\{[^{}\n]{0,200}\}|[^/@\s\"'<>?\#])*+"
+
+
 # A URL's scheme + optional userinfo + host. Group 1 = scheme, group 2 =
 # userinfo (the `user[:pass]` before `@`, if any), group 3 = host — either a
 # bracketed IPv6 literal `[…]` or a normal host up to the first `:`/`/`/`?`/`#`/
@@ -91,9 +100,20 @@ DOMAIN_PATTERN = re.compile(
 # The lookahead rejects the whole run rather than excluding the chars from the class, so the engine cannot
 # backtrack to a literal prefix (`api-` in `api-${env}.corp.io`) and mask half a template.
 URL_HOST_PATTERN = re.compile(
-    r"(https?://)(?:([^/@\s\"'<>]*)@)?"
+    # userinfo is never read as the host: in `https://deploy:pw@${HOST}` the template host fails below, and without the second
+    # branch the engine fell back to `deploy` as the host
+    rf"(https?://)(?:({_URL_USERINFO})@|(?!{_URL_USERINFO_NO_QUERY}@))"
     r"(?![^/:\s\"'<>?#\\)\]},;]*[${(])"
     r"(\[[0-9A-Fa-f:.]+\]|[^/:\s\"'<>?#\\)\]},;]+(?<!\.))",
+    re.IGNORECASE,
+)
+
+# A URL whose host holds an interpolation, the part URL_HOST_PATTERN refuses: `https://${TENANT}.client.ru/api`, `https://{s}.tile.client.ru`,
+# `https://$(hostname).client.ru`. buildsafe.parse_endpoint says which part of it is a real domain.
+_URL_HOST_CHAR = r"[^/:\s\"'`<>?\#\\)\]},;$%{(|@]"
+_URL_INTERPOLATION_RE = re.compile(URL_INTERPOLATION)
+URL_TEMPLATED_HOST_PATTERN = re.compile(
+    rf"https?://(?:{_URL_USERINFO}@)?{_URL_HOST_CHAR}*{URL_INTERPOLATION}(?:{_URL_HOST_CHAR}|{URL_INTERPOLATION})*",
     re.IGNORECASE,
 )
 
@@ -216,6 +236,9 @@ UNIVERSAL_URL_HOSTS = frozenset({
     "my-domain.com", "example.dev", "example.app", "example.io", "example.local", "example.test", "test.com",
     "foo.com", "bar.com", "foo.bar", "provider.com", "somedomain.com", "some-domain.com", "yourcompany.com",
     "company.com", "yourapp.com", "myapp.com", "your-app.com", "my-app.com", "placeholder.com",
+    # public map tile servers, always addressed through a template: `https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png`
+    "openstreetmap.org", "openstreetmap.fr", "opentopomap.org", "cartocdn.com", "arcgisonline.com", "mapbox.com", "stadiamaps.com",
+    "thunderforest.com", "openmaptiles.org",
     "cbr.ru",   # Central Bank of Russia public rate feed (1c14f1b1: a currency-updater extension lost its feed URL)
     # OSS funding platforms / maintainer pages in every lockfile's `funding` fields (a3ba8b0e: ~14 masked per package-lock.json)
     "opencollective.com", "tidelift.com", "patreon.com", "paypal.me", "paypal.com", "ko-fi.com", "liberapay.com",
@@ -362,7 +385,7 @@ class EndpointDetector(Detector):
                 # of coordinates is not an address (2348a140 shipped a 203.0.113.x literal inside app.component.html)
                 if pattern is IPV4_PATTERN and in_svg_path_data(target.content, start):
                     continue
-                line = target.content[:start].count("\n") + 1
+                line = line_at(target.content, start)
                 findings.append(
                     Finding(
                         detector="EndpointDetector",
@@ -389,6 +412,9 @@ class EndpointDetector(Detector):
         findings = []
         for m in URL_HOST_PATTERN.finditer(target.content):
             userinfo, host = m.group(2), m.group(3)
+            if userinfo and _URL_INTERPOLATION_RE.search(userinfo):
+                findings += self._endpoint_parts(target, m)
+                continue
             if not userinfo:
                 # No userinfo: an IP-literal host is left to _detect_public_ips
                 # (avoids a duplicate), and an allowlisted/kept host is skipped.
@@ -407,7 +433,59 @@ class EndpointDetector(Detector):
             end = m.end(3)
             if not self._in_zones(target, start, end):
                 continue
-            line = target.content[:start].count("\n") + 1
+            findings.append(self._url_finding(target, start, end))
+        for m in URL_TEMPLATED_HOST_PATTERN.finditer(target.content):
+            findings += self._endpoint_parts(target, m)
+        return findings
+
+    def _endpoint_parts(self, target: ScanTarget, m: "re.Match[str]") -> list[Finding]:
+        """A URL with an interpolation, judged by part exactly like the scrubber does (history_ops._mask_one_endpoint)."""
+        ep = parse_endpoint(m.group())
+        if ep is None:
+            return []
+        leaks = ep.secrets + [(a, b) for a, b in ep.hosts if not _is_kept_url_host(m.group()[a:b].strip("[]"), self.keep)]
+        if ep.login and ep.login_leaks:
+            leaks.append(ep.login)
+        spans = [(m.start() + a, m.start() + b) for a, b in leaks]
+        return [self._url_finding(target, a, b) for a, b in spans if self._in_zones(target, a, b)]
+
+    @staticmethod
+    def _url_finding(target: ScanTarget, start: int, end: int) -> Finding:
+        return Finding(
+            detector="EndpointDetector",
+            category=Category.ENDPOINT,
+            severity=Severity.MEDIUM,
+            file_path=target.file_path,
+            line=line_at(target.content, start),
+            offset_start=start,
+            offset_end=end,
+            matched_value=target.content[start:end],
+        )
+
+    def _detect_internal_domains(self, target: ScanTarget) -> list[Finding]:
+        findings = []
+        for m in DOMAIN_PATTERN.finditer(target.content):
+            domain = m.group().lower()
+            start, end = m.start(), m.end()
+            # Cheapest, most selective test first: only an internal-TLD or domain-list host can be flagged. The zone
+            # test is O(#zones) per call and a minified bundle has ~30k dotted names (`e.exports.default`) × ~20k
+            # string zones — checking zones first cost ~4 min per 1.9 MB vendors.async.js blob. All four tests are pure,
+            # so their order does not change the findings.
+            is_internal = any(domain.endswith(tld) for tld in INTERNAL_TLDS)
+            is_in_list = domain in self.domain_list or any(
+                domain.endswith("." + d) for d in self.domain_list
+            )
+            if not (is_internal or is_in_list):
+                continue
+            if domain in self.keep or any(
+                domain.endswith("." + k) for k in self.keep
+            ):
+                continue
+            if _is_generic_internal_host(domain):
+                continue  # docker/minikube/k8s/`.env.local` standard host → not a leak
+            if not self._in_zones(target, start, end):
+                continue
+            line = line_at(target.content, start)
             findings.append(
                 Finding(
                     detector="EndpointDetector",
@@ -417,42 +495,9 @@ class EndpointDetector(Detector):
                     line=line,
                     offset_start=start,
                     offset_end=end,
-                    matched_value=target.content[start:end],
+                    matched_value=m.group(),
                 )
             )
-        return findings
-
-    def _detect_internal_domains(self, target: ScanTarget) -> list[Finding]:
-        findings = []
-        for m in DOMAIN_PATTERN.finditer(target.content):
-            domain = m.group().lower()
-            start, end = m.start(), m.end()
-            if not self._in_zones(target, start, end):
-                continue
-            if domain in self.keep or any(
-                domain.endswith("." + k) for k in self.keep
-            ):
-                continue
-            if _is_generic_internal_host(domain):
-                continue  # docker/minikube/k8s/`.env.local` standard host → not a leak
-            is_internal = any(domain.endswith(tld) for tld in INTERNAL_TLDS)
-            is_in_list = domain in self.domain_list or any(
-                domain.endswith("." + d) for d in self.domain_list
-            )
-            if is_internal or is_in_list:
-                line = target.content[:start].count("\n") + 1
-                findings.append(
-                    Finding(
-                        detector="EndpointDetector",
-                        category=Category.ENDPOINT,
-                        severity=Severity.MEDIUM,
-                        file_path=target.file_path,
-                        line=line,
-                        offset_start=start,
-                        offset_end=end,
-                        matched_value=m.group(),
-                    )
-                )
         return findings
 
     @staticmethod

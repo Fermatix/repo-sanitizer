@@ -2,9 +2,15 @@ from __future__ import annotations
 
 import json
 import logging
+import multiprocessing
+import os
 import subprocess
 import tempfile
+import threading
 import time
+from collections import Counter, deque
+from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 from typing import TYPE_CHECKING, Optional
 
@@ -56,6 +62,153 @@ def build_history_detectors(rulepack: Rulepack) -> list[Detector]:
     domain_list = rulepack.dictionaries.get("domains", [])
     detectors.append(EndpointDetector(domain_list, keep=keep))
     return detectors
+
+
+# ---------------------------------------------------------------- parallel scan (RS_HISTORY_SCAN_JOBS, 2026-12-16)
+# Opt-in: unset or 1 = the sequential loop. A 1.17 M-blob history (8d69835f) needed ~35 h sequentially for the gate alone.
+# The per-blob work is pure (read blob, zones, detectors); with N>1 jobs forked workers take ordered chunks and return a
+# per-chunk FindingTally plus the report rows. The parent consumes the chunks IN ORDER, so the tally (first
+# representative of every group, value order) and the report bytes equal the sequential scan. NER stays sequential.
+_PAR: dict = {}
+_PAR_CHUNK = 32
+_PAR_MIN_BLOBS = 2000           # a smaller history is scanned faster than a pool of workers starts to pay off
+
+def history_scan_jobs() -> int:
+    raw = (os.environ.get("RS_HISTORY_SCAN_JOBS", "") or "").strip()
+    try:
+        return max(1, int(raw)) if raw else 1
+    except ValueError:
+        return 1
+
+
+def _read_blob_target(blob_sha: str, path: str, size) -> "tuple[Optional[ScanTarget], Optional[str]]":
+    """(target, None) or (None, skip kind) — the same skip rules as the sequential loop."""
+    rulepack: Rulepack = _PAR["rulepack"]
+    ext = path.rsplit(".", 1)[-1].lower() if "." in path else ""
+    if ext in rulepack.binary_deny_extensions or ext in rulepack.binary_allow_extensions:
+        return None, "binary"
+    if size is not None and size > _PAR["max_bytes"]:
+        return None, "large"
+    result = subprocess.run(["git", "cat-file", "blob", blob_sha], cwd=_PAR["work_dir"], capture_output=True)
+    if result.returncode != 0:
+        return None, "unreadable"
+    raw = result.stdout
+    if b"\x00" in raw[:8192]:
+        return None, "binary"
+    if len(raw) > _PAR["max_bytes"]:
+        return None, "large"
+    content, _enc = decode_bytes_detect(raw)
+    zones = None
+    if Path(path).suffix.lower() in _PAR["code_ext"]:
+        zones = _PAR["ts"].extract_zones(path, content)
+        if zones is None and rulepack.extractor.fallback_enabled:
+            zones = _PAR["fb"].extract_zones(content)
+    return ScanTarget(file_path=f"<history:{blob_sha[:8]}/{path}>", content=content, zones=zones), None
+
+
+def _die_with_parent(parent: int) -> None:
+    """Pool initializer: a worker whose parent was killed blocks on the call queue forever, holding its memory."""
+    def watch() -> None:
+        while os.getppid() == parent:
+            time.sleep(2)
+        os._exit(1)
+    threading.Thread(target=watch, daemon=True).start()
+
+
+def _scan_chunk(chunk: list, want_rows: bool) -> tuple:
+    tally = FindingTally()
+    rows: list = []
+    dropped: Counter = Counter()            # (category, detector) of rows not returned (cap already reached)
+    skipped: Counter = Counter()
+    times: Counter = Counter()
+    for blob_sha, path, size in chunk:
+        target, skip = _read_blob_target(blob_sha, path, size)
+        if target is None:
+            skipped[skip] += 1
+            continue
+        for detector in _PAR["detectors"]:
+            name = type(detector).__name__
+            t0 = time.perf_counter()
+            try:
+                for f in detector.detect(target):
+                    f.compute_hash(_PAR["salt"])
+                    tally.add(f)
+                    row = f.to_report()
+                    if want_rows or row.get("category") == "SECRET":
+                        rows.append(row)
+                    else:
+                        dropped[(row.get("category", ""), row.get("detector", ""))] += 1
+            except Exception as e:
+                logger.debug("Detector %s failed on blob %s: %s", name, blob_sha[:8], e)
+            finally:
+                times[name] += time.perf_counter() - t0
+    return tally, rows, dropped, skipped, times
+
+
+def _run_parallel(ctx: RunContext, detectors: list, blobs: list, report: FindingReportWriter, tally: FindingTally,
+                  jobs: int, ts_extractor, fb_extractor, code_ext, max_bytes: int, detector_times: dict) -> tuple[int, int]:
+    _PAR.update(rulepack=ctx.rulepack, work_dir=str(ctx.work_dir), salt=ctx.salt, detectors=detectors,
+                ts=ts_extractor, fb=fb_extractor, code_ext=code_ext, max_bytes=max_bytes)
+    chunks = [blobs[i:i + _PAR_CHUNK] for i in range(0, len(blobs), _PAR_CHUNK)]
+    logger.info("history blob scan: %d blobs in %d chunks, %d parallel jobs", len(blobs), len(chunks), jobs)
+    skipped: Counter = Counter()
+    t0 = time.perf_counter()
+    t_last = t0
+    done_blobs = 0
+    mp = multiprocessing.get_context("fork")
+    pool = ProcessPoolExecutor(max_workers=jobs, mp_context=mp, initializer=_die_with_parent, initargs=(os.getpid(),))
+    try:
+        pending: deque = deque()
+        nxt = 0
+        broken = False
+        while nxt < len(chunks) or pending:
+            while not broken and nxt < len(chunks) and len(pending) < jobs * 3:
+                cap_open = report.max_rows is None or report.rows < report.max_rows
+                try:
+                    pending.append((chunks[nxt], cap_open, pool.submit(_scan_chunk, chunks[nxt], cap_open)))
+                except BrokenProcessPool:
+                    broken = True
+                    break
+                nxt += 1
+            if pending:
+                chunk, cap_open, fut = pending.popleft()
+            else:                                           # the pool is gone: the rest of the history, one chunk at a time
+                chunk, cap_open, fut = chunks[nxt], True, None
+                nxt += 1
+            n = len(chunk)
+            try:
+                result = fut.result() if fut is not None else _scan_chunk(chunk, cap_open)
+            except BrokenProcessPool:
+                # a worker was killed (out of memory): every pending chunk is lost with it. The chunks are consumed in order,
+                # so scanning the lost ones here gives the same report — slower, never shorter
+                if not broken:
+                    logger.warning("history blob scan: a parallel worker died; the remaining blobs are scanned sequentially")
+                broken = True
+                result = _scan_chunk(chunk, cap_open)
+            ctally, rows, dropped, cskip, ctimes = result
+            tally.extend(ctally)
+            for row in rows:
+                report.write_row(row)
+            for (cat, det), k in dropped.items():
+                report.total += k
+                report.omitted += k
+                report._omitted_by_category[cat] += k
+                report._omitted_by_detector[det] += k
+            skipped.update(cskip)
+            for name, secs in ctimes.items():
+                detector_times[name] = detector_times.get(name, 0.0) + secs
+            done_blobs += n
+            now = time.perf_counter()
+            if now - t_last >= 60 or done_blobs == len(blobs):
+                t_last = now
+                el = now - t0
+                eta = el / max(1, done_blobs) * (len(blobs) - done_blobs)
+                logger.info("history blob scan: %d/%d blobs (%d%%), %dm elapsed, ~%dm left [%d jobs]",
+                            done_blobs, len(blobs), 100 * done_blobs // max(1, len(blobs)), int(el // 60), int(eta // 60), jobs)
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+        _PAR.clear()
+    return skipped["binary"], skipped["large"]
 
 
 def run_history_blob_scan(
@@ -129,6 +282,11 @@ def run_history_blob_scan(
             detector_times["NERDetector"] += time.perf_counter() - t0
             ner_targets.clear()
 
+    jobs = history_scan_jobs()
+    if jobs > 1 and ner_detector is None and len(blobs) >= _PAR_MIN_BLOBS:
+        skipped_binary, skipped_large = _run_parallel(ctx, detectors, blobs, report, tally, jobs, ts_extractor,
+                                                      fb_extractor, CODE_EXTENSIONS, max_bytes, detector_times)
+        blobs = []                               # the sequential loop below has nothing left to do
     t_scan0 = time.perf_counter()
     t_last_log = t_scan0
     for i, (blob_sha, path, size) in enumerate(blobs, 1):

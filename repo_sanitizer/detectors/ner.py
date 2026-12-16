@@ -9,6 +9,7 @@ from repo_sanitizer.detectors.base import (
     Finding,
     ScanTarget,
     Severity,
+    line_at,
 )
 from repo_sanitizer.rulepack import NERConfig
 
@@ -409,7 +410,7 @@ class NERDetector(Detector):
                 start = base_offset + entity["start"]
                 end = base_offset + entity["end"]
                 category, severity = LABEL_MAP[label]
-                line = target.content[: base_offset + entity["start"]].count("\n") + 1
+                line = line_at(target.content, base_offset + entity["start"])
                 raw.setdefault(t_idx, []).append(
                     Finding(
                         detector="NERDetector",

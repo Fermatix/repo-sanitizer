@@ -741,11 +741,14 @@ def test_endpoint_url_host_is_never_a_template_interpolation():
         "base: https://{{ api_host }}/v1",
         "curl https://$(hostname -f)/health",
         "url = 'https://%(host)s/x' % cfg",
-        "const u = `https://api-${env}.acmevendor.io/v1`;",
     ]
     for line in templated:
         assert [m.group(3) for m in URL_HOST_PATTERN.finditer(line)] == [], line
         assert EndpointDetector().detect(ScanTarget(file_path="src/server/index.js", content=line + "\n")) == [], line
+    # the real domain BEHIND an interpolation is a leak, the interpolation stays (2026-12-16)
+    line = "const u = `https://api-${env}.acmevendor.io/v1`;"
+    assert [m.group(3) for m in URL_HOST_PATTERN.finditer(line)] == []
+    assert [f.matched_value for f in EndpointDetector().detect(ScanTarget(file_path="src/server/index.js", content=line + "\n"))] == ["acmevendor.io"]
     # control: a literal host next to an interpolated path is still found
     line = "fetch(`https://api.acmevendor.io/${path}?q=${q}`)"
     assert [m.group(3) for m in URL_HOST_PATTERN.finditer(line)] == ["api.acmevendor.io"]

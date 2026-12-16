@@ -14,12 +14,14 @@ from __future__ import annotations
 
 import re
 
+from repo_sanitizer.buildsafe import in_unity_id_context
 from repo_sanitizer.detectors.base import (
     Category,
     Detector,
     Finding,
     ScanTarget,
     Severity,
+    line_at,
 )
 
 # A run of exactly 10, 12, 13 or 15 digits, not glued to other digits/word chars
@@ -90,7 +92,9 @@ class RuLegalIdDetector(Detector):
             value = m.group(1)
             if not is_valid_ru_legal_id(value):
                 continue
-            line = target.content[:start].count("\n") + 1
+            if in_unity_id_context(target.content, start):
+                continue        # `{fileID: 1234567894}`: an object id — as a literal it would be masked across the whole project
+            line = line_at(target.content, start)
             findings.append(
                 Finding(
                     detector="RuLegalIdDetector",

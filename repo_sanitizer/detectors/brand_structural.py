@@ -23,6 +23,7 @@ from repo_sanitizer.detectors.base import (
     Finding,
     Severity,
     Zone,
+    line_at,
 )
 
 
@@ -164,7 +165,7 @@ class BrandStructuralDetector:
                 if pkg.contains(start, end)
                 else Category.BRAND_IDENTIFIER
             )
-            line = content[:start].count("\n") + 1
+            line = line_at(content, start)
             findings.append(
                 Finding(
                     detector="BrandStructuralDetector",

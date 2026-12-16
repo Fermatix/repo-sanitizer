@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import importlib
 import logging
+import os
+import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
@@ -38,6 +40,14 @@ def _try_language_pack(lang_id: str):
         return get_language(pack_id)
     except Exception:
         return None
+
+
+def _reset_parser(parser) -> None:
+    """After a failed/timed-out parse, drop the half-parsed document state."""
+    try:
+        parser.reset()
+    except Exception:
+        pass
 
 
 def check_grammar_packages(config: ExtractorConfig) -> list[GrammarStatus]:
@@ -861,6 +871,16 @@ class TreeSitterExtractor:
                 f"'{lang.grammar_package}' / tree-sitter-language-pack against the "
                 f"installed tree-sitter."
             ) from e
+        # meta-fleet hotfix 2026-12-09: bound one parse. A pathological input
+        # (vendored bower-asset/punycode/tests/data.js, 18.5 MB) sends
+        # tree-sitter-javascript into superlinear error recovery for hours. On
+        # timeout parse() raises ValueError -> on_parse_error fallback; the
+        # parser is reset there, or the next parse would RESUME the old document.
+        _ts_timeout_s = float(os.environ.get("RS_TS_PARSE_TIMEOUT_S", "120") or 0)
+        if _ts_timeout_s > 0:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", DeprecationWarning)
+                parser.timeout_micros = int(_ts_timeout_s * 1_000_000)
         self._parsers[lang.id] = (parser, ts_language, lang)
         return self._parsers[lang.id]
 
@@ -883,6 +903,7 @@ class TreeSitterExtractor:
         try:
             tree = parser.parse(source_bytes)
         except Exception as e:
+            _reset_parser(parser)
             if self.config.on_parse_error == "fail":
                 raise RuntimeError(f"Tree-sitter parse error for {file_path}: {e}")
             if self.config.on_parse_error == "skip":
@@ -959,6 +980,7 @@ class TreeSitterExtractor:
         try:
             tree = parser.parse(source_bytes)
         except Exception:
+            _reset_parser(parser)
             return None
 
         wanted_set = set(wanted)
