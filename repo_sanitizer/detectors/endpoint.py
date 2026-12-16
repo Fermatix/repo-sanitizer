@@ -102,21 +102,25 @@ _URL_USERINFO_NO_QUERY = rf"(?:{_URL_PIECE}|[^/@\s\"'<>?\#])*+"
 # ``https://${req.get('Host')…}${req.url}`` the capture was `${req.get(` and the mask broke an Express redirect.
 # The lookahead rejects the whole run rather than excluding the chars from the class, so the engine cannot
 # backtrack to a literal prefix (`api-` in `api-${env}.corp.io`) and mask half a template.
+# The quote of a JS template literal, a markdown / table mark and an HTML entity end the host as well: in `fetch(`https://api.client.ru`)`
+# the mask took the closing backtick with it and the file no longer parsed (d1d6c728, 2026-12-16; so since June).
+# A socket, FTP, camera or broker address names its owner like a web address does.
+_URL_SCHEME = r"(?:https?|(?<![A-Za-z0-9+.\-])(?:wss?|ftps?|sftp|rtsps?|mqtts?))://"
 URL_HOST_PATTERN = re.compile(
     # userinfo is never read as the host: in `https://deploy:pw@${HOST}` the template host fails below, and without the second
     # branch the engine fell back to `deploy` as the host
-    rf"(https?://)(?:({_URL_USERINFO})@|(?!{_URL_USERINFO_NO_QUERY}@))"
-    r"(?![^/:\s\"'<>?#\\)\]},;]*(?:[${(]|%\[\d|%[sv@]|%d(?![0-9A-Fa-f]))|%[A-Za-z_][\w.():\-]{2,80}%|(?-i:__[A-Z][A-Z0-9_]{0,60}__|![A-Z_]{3,60}!))"      # `%d0%bf` is a percent-encoded letter
-    r"(\[[0-9A-Fa-f:.]+\]|[^/:\s\"'<>?#\\)\]},;]+(?<!\.))",
+    rf"({_URL_SCHEME})(?:({_URL_USERINFO})@|(?!{_URL_USERINFO_NO_QUERY}@))"
+    r"(?!(?:\*[*.]*+)?[^/:\s\"'`<>?#\\)\]},;|*&]*(?:[${(]|%\[\d|%[sv@]|%d(?![0-9A-Fa-f]))|%[A-Za-z_][\w.():\-]{2,80}%|(?-i:__[A-Z][A-Z0-9_]{0,60}__|![A-Z_]{3,60}!))"      # `%d0%bf` is a percent-encoded letter
+    r"(\[[0-9A-Fa-f:.]+\]|(?:\*[*.]*+)?[^/:\s\"'`<>?#\\)\]},;|*&]+(?<!\.))",
     re.IGNORECASE,
 )
 
 # A URL whose host holds an interpolation, the part URL_HOST_PATTERN refuses: `https://${TENANT}.client.ru/api`, `https://{s}.tile.client.ru`,
 # `https://$(hostname).client.ru`. buildsafe.parse_endpoint says which part of it is a real domain.
-_URL_HOST_CHAR = r"[^/:\s\"'`<>?\#\\)\]},;$%{(|@]"
+_URL_HOST_CHAR = r"[^/:\s\"'`<>?\#\\)\]},;$%{(|@&]"
 _URL_INTERPOLATION_RE = re.compile(URL_INTERPOLATION)
 URL_TEMPLATED_HOST_PATTERN = re.compile(
-    rf"https?://(?:{_URL_USERINFO}@)?{_URL_HOST_CHAR}*{URL_INTERPOLATION}(?:{_URL_HOST_CHAR}|{URL_INTERPOLATION})*",
+    rf"{_URL_SCHEME}(?:{_URL_USERINFO}@)?{_URL_HOST_CHAR}*{URL_INTERPOLATION}(?:{_URL_HOST_CHAR}|{URL_INTERPOLATION})*",
     re.IGNORECASE,
 )
 
@@ -125,6 +129,7 @@ URL_TEMPLATED_HOST_PATTERN = re.compile(
 # distinctive internal machine name like `prod-payments-db`) is MASKED (it is a
 # machine identifier). Operators add their own service names to the keep dict.
 GENERIC_SINGLE_LABEL_HOSTS = frozenset({
+    "mosquitto", "mqtt", "emqx", "vernemq", "mediamtx", "ftp", "sftp", "vsftpd",
     "localhost", "local", "test", "localdomain",
     "web", "app", "api", "www", "ui", "admin", "gateway", "proxy", "server",
     "backend", "frontend", "worker", "queue", "broker", "mq", "auth",
@@ -246,6 +251,7 @@ UNIVERSAL_URL_HOSTS = frozenset({
     # OSS funding platforms / maintainer pages in every lockfile's `funding` fields (a3ba8b0e: ~14 masked per package-lock.json)
     "opencollective.com", "tidelift.com", "patreon.com", "paypal.me", "paypal.com", "ko-fi.com", "liberapay.com",
     "buymeacoffee.com", "feross.org", "sindresorhus.com",
+    "websocket.org", "mosquitto.org", "hivemq.com", "emqx.io",      # public echo servers and test brokers
     # public blockchain nodes, explorers, toolchains and price feeds (a8cd69b5: the devnet RPC of Anchor.toml was masked). Node
     # providers that put a customer into the host (QuickNode, Alchemy) are not here.
     "solana.com", "solscan.io", "anchor-lang.com", "apr.dev", "raydium.io", "ethereum.org", "soliditylang.org", "openzeppelin.com",
@@ -353,13 +359,12 @@ class EndpointDetector(Detector):
             findings, key=lambda f: (f.offset_start, -(f.offset_end - f.offset_start))
         )
         kept: list[Finding] = []
+        reach = -1                          # where the kept findings end; all of them start at or before the next one
         for f in ordered:
-            if any(
-                k.offset_start <= f.offset_start and f.offset_end <= k.offset_end
-                for k in kept
-            ):
+            if f.offset_end <= reach:
                 continue  # exact-duplicate or fully contained in a wider kept finding
             kept.append(f)
+            reach = f.offset_end
         return kept
 
     def _detect_public_ips(self, target: ScanTarget) -> list[Finding]:

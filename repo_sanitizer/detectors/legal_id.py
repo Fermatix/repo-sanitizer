@@ -29,6 +29,11 @@ from repo_sanitizer.detectors.base import (
 _DIGIT_RUN = re.compile(r"(?<![\w.])(\d{10}|\d{12}|\d{13}|\d{15})(?![\w.])")
 
 
+def legal_id_matches(content: str) -> list[re.Match]:
+    """The bare legal ids of a text (the anchors of ``RuRequisitesDetector`` too)."""
+    return [m for m in _DIGIT_RUN.finditer(content) if is_valid_ru_legal_id(m.group(1)) and not in_unity_id_context(content, m.start(1))]
+
+
 def _inn10_valid(d: str) -> bool:
     coef = (2, 4, 10, 3, 5, 9, 4, 6, 8)
     ctrl = sum(int(d[i]) * coef[i] for i in range(9)) % 11 % 10
@@ -87,13 +92,9 @@ class RuLegalIdDetector(Detector):
 
     def detect(self, target: ScanTarget) -> list[Finding]:
         findings: list[Finding] = []
-        for m in _DIGIT_RUN.finditer(target.content):
+        for m in legal_id_matches(target.content):      # (not `{fileID: 1234567894}`: as a literal it would be masked across the project)
             start, end = m.start(1), m.end(1)
             value = m.group(1)
-            if not is_valid_ru_legal_id(value):
-                continue
-            if in_unity_id_context(target.content, start):
-                continue        # `{fileID: 1234567894}`: an object id — as a literal it would be masked across the whole project
             line = line_at(target.content, start)
             findings.append(
                 Finding(

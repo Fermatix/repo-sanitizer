@@ -141,6 +141,10 @@ def _literal_domain(text: str, known_tld: bool) -> "tuple[int, int] | None":
 _LIST_MEMBER_RE = re.compile(r"(?:\[[0-9A-Fa-f:.]+\]|[\w.\-]+)(?::\d*)?[)\]};.]*\Z")
 
 
+# what ends the host of a web address: the quote of a JS template literal, a table bar, a markdown mark, an HTML entity (`&quot;`)
+_HOST_END_RE = re.compile(r"[`|*&]")
+
+
 def _authority_hosts(auth: str, members: bool = True) -> "tuple[list[tuple[int, int]], bool]":
     """(offsets of every LITERAL host in a URL authority, is there an interpolation). Covers a replica set
     (`db1.client.ru:27017,db2.client.ru:27017` — only the first member was masked before), the real domain around an
@@ -158,6 +162,11 @@ def _authority_hosts(auth: str, members: bool = True) -> "tuple[list[tuple[int, 
             while n < len(pieces) and _LIST_MEMBER_RE.match(pieces[n]) and _literal_domain(trim_host(pieces[n].partition(":")[0]), known_tld=True):
                 n += 1
             pieces, cut = pieces[:n], n < len(pieces)
+            for i, piece in enumerate(pieces):
+                end = _HOST_END_RE.search(piece, len(piece) - len(piece.lstrip("*.")))       # `*.`, `**.`, `*.*.` begin a wildcard host
+                if end:
+                    pieces, cut = pieces[:i] + [piece[:end.start()]], True
+                    break
         for i, piece in enumerate(pieces):
             left = k > 0 and i == 0                                     # an interpolation right before this piece
             right = k < len(tokens) and i == len(pieces) - 1 and not cut    # … right after it
@@ -196,6 +205,7 @@ _ENDPOINT_RE = re.compile(
     r"(?:[A-Za-z][\w+.\-]*:)?[A-Za-z][\w+.\-]*://"
     rf"(?:(?P<userinfo>(?:(?:{_ENDPOINT_PIECE}|[^/\s?#@])*+@)*(?:{_ENDPOINT_PIECE}|[^/\s?#@])*+|[^/@\s?#:]*:(?!\d+[?#,])[^/@\s]*)@)?"
     rf"(?P<auth>(?:{_ENDPOINT_PIECE}|[^/\s?#])*+)")
+_ONE_HOST_SCHEMES = frozenset({"http", "https", "ws", "wss", "ftp", "ftps", "sftp", "rtsp", "rtsps", "mqtt", "mqtts"})     # no list of members
 _NEXT_ENDPOINT_RE = re.compile(r"(?<=[,;|])(?=(?:[A-Za-z][\w+.\-]{0,40}:)?[A-Za-z][\w+.\-]{0,40}://)")
 
 
@@ -230,7 +240,7 @@ def parse_endpoint(value: str) -> "Endpoint | None":
         return None
     u0, u1 = m.span("userinfo")
     base = m.start("auth")
-    http = value[:4].lower() == "http"
+    http = value.partition("://")[0].lower() in _ONE_HOST_SCHEMES
     hosts, interpolated = _authority_hosts(m.group("auth"), members=not http)
     secrets = [(u0 + a, u0 + b) for a, b in userinfo_secrets(m.group("userinfo"), interpolated and not hosts)] if u0 >= 0 else []
     rest, at = "", 0
@@ -273,6 +283,8 @@ _MAX_PLACEHOLDER = 400          # nobody writes a longer one, and the patterns a
 
 
 def _is_literal_secret(value: str, among_variables: bool = False) -> bool:
+    if value.lower() in ("x-oauth-basic", "x-access-token", "x-oauth-token"):     # `https://$TOKEN:x-oauth-basic@github.com`: the fixed word of git hosts
+        return False
     if value == "REDACTED" or value.startswith("REDACTED_") or _MASKED_LOGIN_RE.match(value):
         return False
     if len(value) > _MAX_PLACEHOLDER:
@@ -319,12 +331,14 @@ def userinfo_secrets(userinfo: str, host_is_variable: bool = False) -> "list[tup
 # number anywhere else in the file (a phone in `m_Text`, a card in a JSON asset) is still masked.
 _UNITY_ID_CTX = (r"(?:(?<![A-Za-z0-9_])(?:fileID|mainObjectFileID|internalID|m_FileID|m_PathID|m_LocalIdent(?:if|f)ierInFile|m_SortingLayerID"
                  r"|m_ComponentGlyphIDs)(?:\\?[\"'])?[ \t]*:[ \t]*-?"
-                 r"|--- !u!\d{1,10} &-?|(?:\A|\n)timeCreated:[ \t]*)\Z")
+                 r"|--- !u!\d{1,10} &-?|(?:\A|\n)timeCreated:[ \t]*"
+                 # constants of the public Telegram protocol in every copy of GramJS (d1d6c728: 650 of them, the library could not work)
+                 r"|(?<![A-Za-z0-9_])(?:(?:CONSTRUCTOR|SUBCLASS_OF)_ID|constructorId|subclassOfId)[\"']?[ \t]*(?::|[=!]?={1,2})[ \t]*-?)\Z")
 # Only in a file that begins like a Unity one, the names are too common for any other (d7dd1738, 37516fcb, 2026-12-16): name hashes of
 # TextMesh Pro, particle seeds, scene object ids, SerializeReference ids, hashes of animated properties, the id table of a .meta file,
 # and the same fields as a prefab override (`propertyPath: …` + `value:` on the next line).
 _UNITY_FILE_CTX = (r"(?:\n[ \t]*(?:-[ \t]+)?(?:(?:[A-Za-z_]{1,24}H|h)ashCode|randomSeed|[Uu]niqueID|rid):[ \t]*-?|\n[ \t]*(?:-[ \t]+)?first:\r?\n[ \t]+\d{1,4}:[ \t]*-?"
-                   r"|\n[ \t]*-[ \t]+path:[ \t]*|\n[ \t]*-[ \t]+path:[ \t]*\d{1,10}\r?\n[ \t]+attribute:[ \t]*"
+                   r"|\n[ \t]*-[ \t]+(?:serializedVersion:[ \t]*\d{1,2}\r?\n[ \t]+)?path:[ \t]*(?:\d{1,10}\r?\n[ \t]+attribute:[ \t]*)?"
                    r"|\n[ \t]*propertyPath:[ \t]*[\w.\[\]]{0,100}(?:[hH]ashCode|randomSeed|m_SortingLayerID|[Uu]niqueID)\r?\n[ \t]*value:[ \t]*-?)\Z")
 _UNITY_FILE_HEAD = r"(?:%YAML 1\.1\r?\n%TAG !u! |fileFormatVersion: \d+\r?\n)"
 _UNITY_NAME_TABLE = r"\n {6,}[^\r\n:]{1,160}:[ \t]*-?\Z"          # `nameFileIdTable:` of a sprite sheet: sprite name → its id

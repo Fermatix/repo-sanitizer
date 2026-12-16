@@ -90,7 +90,7 @@ def test_userinfo_secrets(ui, expected):
 
 @pytest.mark.parametrize("ui,expected", [
     ("0123456789abcdef0123456789abcdef", ["0123456789abcdef0123456789abcdef"]), ("ghp_abcDEF0123456789", ["ghp_abcDEF0123456789"]),
-    ("0123456789abcdef:", ["0123456789abcdef"]), ("glpat9XYZabc1234:x-oauth-basic", ["glpat9XYZabc1234", "x-oauth-basic"]),
+    ("0123456789abcdef:", ["0123456789abcdef"]), ("glpat9XYZabc1234:x-oauth-basic", ["glpat9XYZabc1234"]),
     ("deploy", []), ("oauth2", []), ("x-access-token", []), ("gitlab-ci-token", []), ("$TOKEN_0123456789", []), ("%s", []), ("REDACTED_0123456789ab", []),
 ])
 def test_a_lone_token_in_userinfo_is_a_secret_and_a_login_is_not(ui, expected):
@@ -211,6 +211,7 @@ UNITY_FIELDS = [
     (META, "  - first:\n      213: -@\n    second: a_0\n"), (SCENE, "      propertyPath: randomSeed\n      value: -@\n"),
     (SCENE, "      propertyPath: m_textInfo.materialHashCode\r\n      value: @\n"), (SCENE, "      propertyPath: items.Array.data[3].UniqueID\n      value: @\n"),
     (SCENE, "    - path: @\n      attribute: 1\n"), (SCENE, "    - path: 5\n      attribute: @\n"),
+    (SCENE, "    - serializedVersion: 2\n      path: @\n      attribute: 1\n"), (SCENE, "    - serializedVersion: 2\r\n      path: 5\r\n      attribute: @\r\n"),
     (META, "    nameFileIdTable:\n      hero_0: 5\n      big hero_1: -@\n  spritePackingTag: \n"), ("﻿" + META, "    nameFileIdTable:\n      hero_0: @\n")]
 NUMBERS = ["1655123453", "4111111111111111", "79991234567", "89991234567"]
 

@@ -30,7 +30,7 @@ from repo_sanitizer.detectors.base import (
     ScanTarget,
     Severity,
 )
-from repo_sanitizer.detectors.legal_id import _DIGIT_RUN, is_valid_ru_legal_id
+from repo_sanitizer.detectors.legal_id import is_valid_ru_legal_id, legal_id_matches
 
 WINDOW = 6
 _RUN = re.compile(r"(?<![\w.])(\d{8,20})(?![\w.])")
@@ -50,8 +50,7 @@ class RuRequisitesDetector(Detector):
 
     def detect(self, target: ScanTarget) -> list[Finding]:
         content = target.content
-        anchors = [m.start(1) for m in _DIGIT_RUN.finditer(content) if is_valid_ru_legal_id(m.group(1))
-                   and not in_unity_id_context(content, m.start(1))]
+        anchors = [m.start(1) for m in legal_id_matches(content)]
         if not anchors:
             return []
         line_starts = [0] + [i + 1 for i, c in enumerate(content) if c == "\n"]
