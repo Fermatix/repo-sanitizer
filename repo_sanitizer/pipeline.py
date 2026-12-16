@@ -12,6 +12,7 @@ from repo_sanitizer.rulepack import load_rulepack
 from repo_sanitizer.steps.fetch import fetch
 from repo_sanitizer.steps.gate import run_gate_check
 from repo_sanitizer.steps.history_blob_scan import build_history_detectors, run_history_blob_scan
+from repo_sanitizer.steps.history_rewrite import tell_path_uuids
 from repo_sanitizer.steps.history_rewrite import run_history_rewrite, run_history_secret_gate
 from repo_sanitizer.steps.history_scan import run_history_scan
 from repo_sanitizer.steps.inventory import run_inventory
@@ -164,6 +165,7 @@ def run_sanitize(
     detectors = build_detectors(
         rulepack, ner_service_url=ctx.ner_service_url, ner_scope=ctx.ner_scope
     )
+    tell_path_uuids(ctx, detectors, history_detectors)
     ner_detector = next((d for d in detectors if isinstance(d, NERDetector)), None)
     # NER over history (commit metadata + every blob) is the expensive 15-40h path;
     # run it ONLY under --ner-scope all. Default "head" scans NER on the working tree
@@ -357,6 +359,7 @@ def run_scan_only(
     detectors = build_detectors(
         rulepack, ner_service_url=ctx.ner_service_url, ner_scope=ctx.ner_scope
     )
+    tell_path_uuids(ctx, detectors, history_detectors)
     ner_detector = next((d for d in detectors if isinstance(d, NERDetector)), None)
     metadata_detectors = detectors if ctx.ner_scope == "all" else history_detectors
     history_ner = ner_detector if ctx.ner_scope == "all" else None
@@ -447,6 +450,7 @@ def run_gate_only(
     detectors = build_detectors(
         rulepack, ner_service_url=ctx.ner_service_url, ner_scope=ctx.ner_scope
     )
+    tell_path_uuids(ctx, detectors, history_detectors)
     ner_detector = next((d for d in detectors if isinstance(d, NERDetector)), None)
     metadata_detectors = detectors if ctx.ner_scope == "all" else history_detectors
     history_ner = ner_detector if ctx.ner_scope == "all" else None

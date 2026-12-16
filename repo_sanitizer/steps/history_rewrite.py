@@ -4,6 +4,7 @@ import ipaddress
 import json
 import logging
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -70,6 +71,7 @@ class FilterPlan:
     scrub_urls: bool = False                                   # Pass-1 only (non-allowlisted URL-host pass)
     blank_raster_images: bool = False                          # rulepack policy: raster image blobs → white placeholders
     mask_config_values: bool = False
+    keep_uuids: list = field(default_factory=list)             # the ones that stand in paths
     credential_literals: list = field(default_factory=list)    # the secret_literals that are credentials (rotation journal)
     journal_secrets: bool = False                              # Pass-1: write artifacts/history_secrets.json
 
@@ -97,6 +99,7 @@ def run_history_rewrite(ctx: RunContext) -> None:
         binary_deny_extensions=rulepack.binary_deny_extensions,
         allow_suffixes=rulepack.allow_suffixes,
         keep=sorted(keep),
+        keep_uuids=sorted(path_uuids(ctx)),
         scrub_public_ips=True,
         scrub_urls=True,
         blank_raster_images=rulepack.blank_raster_images,
@@ -110,6 +113,37 @@ def run_history_rewrite(ctx: RunContext) -> None:
                                "(uv sync --extra images) or set blank_raster_images: false") from None
     _run_filter_repo(ctx, plan, "_filter_repo_script.py", "history_rewrite_log.txt")
     logger.info("History rewrite complete")
+
+
+_UUID_B_RE = re.compile(rb"[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}")
+
+
+def path_uuids(ctx: RunContext) -> frozenset[str]:
+    """UUIDs that name a file or a folder anywhere in the history: paths keep them, so the content that refers to them does too.
+    A path the rewrite deletes does not count."""
+    found = getattr(ctx, "_path_uuids", None)
+    if found is None:
+        from repo_sanitizer.redaction.history_ops import Scrubber
+        rules = {k: getattr(ctx.rulepack, k, None) for k in ("deny_globs", "binary_deny_extensions", "allow_suffixes")}
+        gone = Scrubber(ctx.salt, **rules).should_remove_path
+        found = ctx._path_uuids = frozenset(_uuids_in_paths(str(ctx.work_dir), gone))
+    return found
+
+
+def tell_path_uuids(ctx: RunContext, *detectors: list) -> None:
+    for d in (d for group in detectors for d in group if hasattr(d, "path_uuids")):
+        d.path_uuids = path_uuids(ctx)
+
+
+def _uuids_in_paths(work: str, gone=lambda path: False) -> set[str]:
+    out: set[str] = set()
+    with subprocess.Popen(["git", "log", "--all", "-m", "--no-renames", "--pretty=format:", "--name-only"], cwd=work,
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as p:
+        for line in p.stdout:
+            found = _UUID_B_RE.findall(line)
+            if found and not gone(line.strip().strip(b'"')):
+                out.update(v.decode().lower() for v in found)
+    return out
 
 
 def run_brand_map_rewrite(ctx: RunContext, brand_map_rows: list) -> None:
@@ -627,6 +661,7 @@ def _build_filter_script(plan: FilterPlan) -> str:
     blank_images_repr = repr(bool(plan.blank_raster_images))
     mask_config_repr = repr(bool(plan.mask_config_values))
     credential_literals_repr = repr(list(plan.credential_literals))
+    keep_uuids_repr = repr(list(plan.keep_uuids))
     journal_repr = repr(bool(plan.journal_secrets))
 
     return textwrap.dedent(
@@ -678,6 +713,7 @@ def _build_filter_script(plan: FilterPlan) -> str:
             scrub_urls={scrub_urls_repr},
             blank_raster_images={blank_images_repr},
             credential_literals={credential_literals_repr},
+            keep_uuids={keep_uuids_repr},
         )
 
         args = fr.FilteringOptions.default_options()

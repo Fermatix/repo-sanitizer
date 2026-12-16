@@ -235,6 +235,8 @@ def _check_ref_names(ctx: RunContext) -> list[str]:
     except Exception:  # noqa: BLE001
         terms = []
     brands = BrandMatcher([t for t in terms if t and len(t.removeprefix("=")) >= 3])
+    from repo_sanitizer.redaction.uuids import is_settled
+    from repo_sanitizer.steps.history_rewrite import path_uuids
     dirty: list[str] = []
     for name in heads:
         if brands.find(name):
@@ -242,7 +244,7 @@ def _check_ref_names(ctx: RunContext) -> list[str]:
             continue
         for p in rulepack.pii_patterns:
             try:
-                if p.pattern.search(name):
+                if any(p.name != "uuid" or not is_settled(m.group(), path_uuids(ctx)) for m in p.pattern.finditer(name)):
                     dirty.append(name)
                     break
             except Exception:  # noqa: BLE001

@@ -147,7 +147,7 @@ def _build_name_scrubber(ctx: RunContext, brand_map_rows: list | None) -> Scrubb
     if rulepack is None:
         return Scrubber(ctx.salt)
 
-    from repo_sanitizer.steps.history_rewrite import _collect_person_literals
+    from repo_sanitizer.steps.history_rewrite import _collect_person_literals, path_uuids
     from repo_sanitizer.steps.scan import build_brand_terms
 
     _terms, keep = build_brand_terms(rulepack)
@@ -165,6 +165,7 @@ def _build_name_scrubber(ctx: RunContext, brand_map_rows: list | None) -> Scrubb
         secret_literals=sorted(secrets),
         person_literals=_collect_person_literals(ctx),
         keep=sorted(keep),
+        keep_uuids=sorted(path_uuids(ctx)),
         scrub_public_ips=True,
         scrub_urls=True,
     )

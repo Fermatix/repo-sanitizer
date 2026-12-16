@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 
+from repo_sanitizer.redaction import uuids
 from repo_sanitizer.buildsafe import contains_mask, in_unity_id_context, is_template, is_variable_slot, luhn_ok, parse_endpoint, split_endpoints
 from repo_sanitizer.detectors.base import (
     Category,
@@ -48,6 +49,12 @@ class RegexPIIDetector(Detector):
     def __init__(self, patterns: list[PIIPattern], keep: set[str] | None = None) -> None:
         self.patterns = patterns
         self.keep = keep or set()
+        self.path_uuids: "set[str] | frozenset[str]" = frozenset()
+
+    @staticmethod
+    def _bytes_at(text: str, start: int, end: int) -> tuple[int, int]:
+        at = len(text[max(0, start - 360):start].encode("utf-8", "replace"))
+        return at, at + end - start
 
     def detect(self, target: ScanTarget) -> list[Finding]:
         findings = []
@@ -59,6 +66,9 @@ class RegexPIIDetector(Detector):
                 if not self._in_zones(target, start, end):
                     continue
                 value = m.group()
+                if pat.name == "uuid" and (uuids.is_settled(value, self.path_uuids)
+                                           or uuids.names_a_type(target.content[max(0, start - 360):end + 200].encode("utf-8", "replace"), *self._bytes_at(target.content, start, end))):
+                    continue            # what redaction/history_ops.py leaves or has replaced by one of the same shape
                 # A connection string is judged by part: one masked host says nothing about the next one, one `%s` nothing
                 # about the host beside it.
                 if pat.name in _URL_LIKE_NAMES:

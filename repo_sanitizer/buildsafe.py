@@ -340,7 +340,7 @@ _UNITY_ID_CTX = (r"(?:(?<![A-Za-z0-9_])(?:fileID|mainObjectFileID|internalID|m_F
 # packed colours and every other number under a field of Unity itself (`m_fileSize`, 601b359f), unless the field holds a text
 _UNITY_OWN_FIELD = (r"m_(?![A-Za-z0-9_]*(?i:text|name|string|value|title|label|phone|inn|account|card|number|contact|tooltip|description|content"
                     r"|token|key|secret|pass|pwd|auth|pin|pan|tel|mobile|whatsapp|viber|support|ogrn|kpp|snils|bik|iban|requisit|mail|login|user|owner))[A-Za-z0-9_]{1,60}")
-_UNITY_FILE_CTX = (r"(?:\n[ \t]*(?:-[ \t]+)?(?:(?:[A-Za-z_]{1,24}H|h)ashCode|randomSeed|[Uu]niqueID|rid|rgba|" + _UNITY_OWN_FIELD + r"):[ \t]*-?|\n[ \t]*(?:-[ \t]+)?first:\r?\n[ \t]+\d{1,4}:[ \t]*-?"
+_UNITY_FILE_CTX = (r"(?:\n[ \t]*(?:-[ \t]+)?(?:(?:[A-Za-z_]{1,24}H|h)ashCode|randomSeed|[Uu]niqueID|rid|rgba|targetPrefab|" + _UNITY_OWN_FIELD + r"):[ \t]*-?|\n[ \t]*(?:-[ \t]+)?first:\r?\n[ \t]+\d{1,4}:[ \t]*-?"
                    r"|\n[ \t]*-[ \t]+(?:serializedVersion:[ \t]*\d{1,2}\r?\n[ \t]+)?path:[ \t]*(?:\d{1,10}\r?\n[ \t]+attribute:[ \t]*)?"
                    r"|\n[ \t]*propertyPath:[ \t]*[\w.\[\]]{0,100}(?:[hH]ashCode|randomSeed|m_SortingLayerID|[Uu]niqueID|\.rgba)\r?\n[ \t]*value:[ \t]*-?)\Z")
 _UNITY_FILE_HEAD = r"(?:%YAML 1\.1\r?\n%TAG !u! |fileFormatVersion: \d+\r?\n)"
@@ -356,6 +356,8 @@ _UNITY_FILE_RX = _str_and_bytes(_UNITY_FILE_CTX)
 _UNITY_HEAD_RX = _str_and_bytes(_UNITY_FILE_HEAD, r"\A", "﻿?")
 _UNITY_TABLE_RX = _str_and_bytes(_UNITY_NAME_TABLE)
 _UNITY_OUT_RX = _str_and_bytes(r"\n(?! {6})")           # a line that leaves the table
+_UNITY_KEY_BEFORE, _UNITY_KEY_AFTER = _str_and_bytes(r"\n {4}\Z"), _str_and_bytes(r"\d{1,20}:(?: |\r?\n)")      # `m_TOS:` of an avatar, hash of a bone: its path (94d2786d)
+_UNITY_TOS_OUT = _str_and_bytes(r"\n(?! {4})")
 _UNITY_ID_WINDOW = 192
 
 
@@ -373,6 +375,9 @@ def in_unity_id_context(text, start: int) -> bool:
         return False
     if _UNITY_FILE_RX[k].search(pre):
         return True
+    if _UNITY_KEY_BEFORE[k].search(pre) and _UNITY_KEY_AFTER[k].match(text, start):
+        p = text.rfind(b"\n  m_TOS:" if k else "\n  m_TOS:", max(0, start - 200_000), start)
+        return p >= 0 and not _UNITY_TOS_OUT[k].search(text, p + 1, start)
     if (b"%YAML" if k else "%YAML") in head.group() or not _UNITY_TABLE_RX[k].search(pre):      # only a .meta file has the table
         return False
     p = text.rfind(b"\n    nameFileIdTable:" if k else "\n    nameFileIdTable:", max(0, start - 200_000), start)

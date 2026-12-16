@@ -52,6 +52,7 @@ from repo_sanitizer.buildsafe import (
     split_userinfo,
     split_endpoints,
 )
+from repo_sanitizer.redaction import uuids
 from repo_sanitizer.redaction.key_text import key_end
 from repo_sanitizer.detectors.endpoint import (
     IPV4_PATTERN,
@@ -682,8 +683,11 @@ class Scrubber:
         scrub_urls: bool = False,
         blank_raster_images: bool = False,
         credential_literals: Optional[list] = None,
+        keep_uuids: Optional[list] = None,
     ) -> None:
         self.salt = salt
+        self._keep_uuids = frozenset(keep_uuids or ())
+        self._uuid_cache: dict[bytes, bytes] = {}
         # Rotation journal: what was masked as a CREDENTIAL, by value hash and place, never the value. The history rewrite is
         # the only step that sees a secret of an old commit; without it the partner's list of keys to rotate missed ~50 repos.
         self._secrets_seen: dict[tuple[str, str], dict] = {}
@@ -730,6 +734,7 @@ class Scrubber:
         self._secret_url_re: Optional[re.Pattern] = None        # keep "?name=", mask value
         self._luhn_res: list[tuple[bytes, re.Pattern]] = []     # mask only if Luhn-valid
         self._first_res: list[re.Pattern] = []
+        self._uuid_re: Optional[re.Pattern] = None
         self._other_pii: list[tuple[bytes, re.Pattern]] = []    # REDACTED_<NAME>_<hash>
         # Cyrillic-bearing patterns (fio_ru / ogrn_ru / kpp_ru / inn_ru): a BYTE
         # regex cannot express a Cyrillic char class / lookbehind (each char is 2
@@ -773,6 +778,8 @@ class Scrubber:
                 self._raw_grouped_res.append(rx)
             elif name in _LUHN_NAMES:
                 self._luhn_res.append((name.encode(), rx))
+            elif name == "uuid":
+                self._uuid_re = rx
             else:
                 self._other_pii.append((name.encode(), rx))
                 if name in _FIRST_NAMES:
@@ -820,7 +827,7 @@ class Scrubber:
         byte_res += self._phone_res + self._rpc_key_res + self._url_endpoint_res + self._grouped_secret_res + self._raw_grouped_res
         if self._secret_url_re is not None:
             byte_res.append(self._secret_url_re)
-        byte_res += [rx for _n, rx in self._luhn_res] + [rx for _n, rx in self._other_pii]
+        byte_res += [rx for _n, rx in self._luhn_res] + [rx for _n, rx in self._other_pii] + [rx for rx in (self._uuid_re,) if rx is not None]
         if self._scrub_urls:
             byte_res += [self._url_re, self._url_tpl_re]
         if self._scrub_public_ips:
@@ -909,6 +916,8 @@ class Scrubber:
             data = self._mask_keys(rx, data, under_header=False)
         data = self._secret_scrub.apply(data)
         data = self._person_scrub.apply(data)
+        if self._uuid_re is not None:               # before the rules that could take the digits of one for a phone
+            data = self._uuid_re.sub(self._mask_uuid, data)
         for rx in self._rpc_key_res:                # recognised by the provider's host, which the next step masks
             data = rx.sub(self._mask_grouped, data)
         # Connection-string / URL endpoints: host-only mask, placeholders stay. BEFORE the e-mail pass: `%s@db7.client.ru` inside
@@ -1030,6 +1039,17 @@ class Scrubber:
 
     def _hash_str(self, value: str) -> str:
         return hash12(self.salt, value.encode("utf-8", "surrogateescape"))
+
+    def _mask_uuid(self, m: "re.Match[bytes]") -> bytes:
+        """`keep_uuids`: the ones that stand in paths, a file named by one must still be found by the code that names it."""
+        raw = m.group(); new = self._uuid_cache.get(raw)
+        if new is None:
+            value = raw.decode("ascii")
+            new = raw if uuids.is_settled(value, self._keep_uuids) else uuids.replace(value, self.salt).encode()
+            if len(self._uuid_cache) >= 300_000:
+                self._uuid_cache.clear()
+            self._uuid_cache[raw] = new
+        return raw if new != raw and uuids.names_a_type(m.string, m.start(), m.end()) else new
 
     def _mask_whole(self, m: "re.Match[bytes]", name: bytes) -> bytes:
         raw = m.group()
