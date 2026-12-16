@@ -351,11 +351,12 @@ def in_unity_id_context(text, start: int) -> bool:
     k = isinstance(pre, (bytes, bytearray))
     if _UNITY_ID_RX[k].search(pre):
         return True
-    if not _UNITY_HEAD_RX[k].match(text):           # (a later chunk of a huge scene has no head: masked, the safe side)
+    head = _UNITY_HEAD_RX[k].match(text)
+    if not head:                                    # (a later chunk of a huge scene has no head: masked, the safe side)
         return False
     if _UNITY_FILE_RX[k].search(pre):
         return True
-    if not _UNITY_TABLE_RX[k].search(pre):
+    if (b"%YAML" if k else "%YAML") in head.group() or not _UNITY_TABLE_RX[k].search(pre):      # only a .meta file has the table
         return False
     p = text.rfind(b"\n    nameFileIdTable:" if k else "\n    nameFileIdTable:", max(0, start - 200_000), start)
     return p >= 0 and not _UNITY_OUT_RX[k].search(text, p + 1, start)

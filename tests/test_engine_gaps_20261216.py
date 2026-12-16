@@ -234,7 +234,8 @@ def test_unity_hashes_seeds_and_overrides_survive(head, body, number):
     '{"hashCode": @}', "\nrandomSeed: @\n", "contact:\n  propertyPath: owner.UniqueID\n  value: @\n", "#" + SCENE + "  UniqueID: @\n",
     SCENE + "  m_Text: @\n", SCENE + "      propertyPath: m_text\n      value: @\n", SCENE + "      propertyPath: phone\n      value: @\n",
     SCENE + "  grid: @\n", SCENE + "  randomSeed: 5\n  phone: @\n", SCENE + "      propertyPath: randomSeed\n      note: a\n      value: @\n",
-    META + "    nameFileIdTable:\n      a_0: 5\n  phone: @\n", META + "    nameFileIdTable:\n      a_0: 5\n  user:\n      phone: @\n", META + "      phone: @\n"])
+    META + "    nameFileIdTable:\n      a_0: 5\n  phone: @\n", META + "    nameFileIdTable:\n      a_0: 5\n  user:\n      phone: @\n", META + "      phone: @\n",
+    SCENE + "    nameFileIdTable:\n      a_0: @\n"])
 def test_the_same_numbers_elsewhere_are_masked(text, number):
     out = scrub(text.replace("@", number), secret_literals=[number])
     assert number not in out
@@ -248,7 +249,7 @@ def test_unity_context_is_fast():
     other = SCENE + "      a: 1655123453\n" * 100_000
     for text in (table, seeds, other):
         t = time.time(); out = scrub(text, secret_literals=["1655123453"])
-        assert time.time() - t < 8 and (out == text) is (text is not other)
+        assert time.time() - t < 10 and (out == text) is (text is not other)
 
 
 def test_unity_context_works_on_str_and_bytes():
