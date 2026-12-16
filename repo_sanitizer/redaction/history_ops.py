@@ -52,6 +52,7 @@ from repo_sanitizer.buildsafe import (
     split_userinfo,
     split_endpoints,
 )
+from repo_sanitizer.redaction.key_text import key_end
 from repo_sanitizer.detectors.endpoint import (
     IPV4_PATTERN,
     IPV6_PATTERN,
@@ -630,6 +631,33 @@ class LiteralScrubber:
         return data
 
 
+_PEM_LINE_RE = re.compile(rb"-----BEGIN [A-Z ]*PRIVATE KEY-----|REDACTED_PEM_PRIVATE_KEY_")
+_FIRST_NAMES = frozenset({"private_key_der"})
+
+
+def holds_private_key(data: bytes) -> bool:
+    """A Java or PKCS#12 key store with a private key inside, whatever its file is called (`keystore/release` without an extension,
+    bc4faca7). A trust store of public certificates is not one."""
+    if data[:4] in (b"\xfe\xed\xfe\xed", b"\xce\xce\xce\xce"):           # JKS, JCEKS
+        version, count = int.from_bytes(data[4:8], "big"), int.from_bytes(data[8:12], "big")
+        if version not in (1, 2) or not count:
+            return False
+        at = 12
+        for _ in range(min(count, 10_000)):
+            tag = int.from_bytes(data[at:at + 4], "big")
+            if tag != 2:
+                return tag in (1, 3)                                   # a private key, a secret key
+            at += 4
+            at += 2 + int.from_bytes(data[at:at + 2], "big") + 8       # alias, date
+            if version == 2:
+                at += 2 + int.from_bytes(data[at:at + 2], "big")       # certificate type
+            at += 4 + int.from_bytes(data[at:at + 4], "big")
+        return False
+    # PFX: version 3, authenticated content, and a (shrouded) key bag
+    return (data[:1] == b"\x30" and b"\x02\x01\x03\x30" in data[:12] and b"\x2a\x86\x48\x86\xf7\x0d\x01\x07\x01" in data[:64]
+            and any(b"\x2a\x86\x48\x86\xf7\x0d\x01\x0c\x0a\x01" + k in data for k in (b"\x01", b"\x02")))
+
+
 class Scrubber:
     """Holds compiled scrubbing state and exposes git-filter-repo callbacks.
 
@@ -701,6 +729,7 @@ class Scrubber:
         self._raw_grouped_res: list[re.Pattern] = []            # mask group(1) only, no template check (wp_salt)
         self._secret_url_re: Optional[re.Pattern] = None        # keep "?name=", mask value
         self._luhn_res: list[tuple[bytes, re.Pattern]] = []     # mask only if Luhn-valid
+        self._first_res: list[re.Pattern] = []
         self._other_pii: list[tuple[bytes, re.Pattern]] = []    # REDACTED_<NAME>_<hash>
         # Cyrillic-bearing patterns (fio_ru / ogrn_ru / kpp_ru / inn_ru): a BYTE
         # regex cannot express a Cyrillic char class / lookbehind (each char is 2
@@ -746,6 +775,8 @@ class Scrubber:
                 self._luhn_res.append((name.encode(), rx))
             else:
                 self._other_pii.append((name.encode(), rx))
+                if name in _FIRST_NAMES:
+                    self._first_res.append(rx)
 
         # Secret literals → REDACTED_<hash>, exact byte replace (utf-8 + cp1251).
         self._secret_scrub = LiteralScrubber(salt, secret_literals, "REDACTED_",
@@ -874,6 +905,8 @@ class Scrubber:
 
         ``is_svg`` — the chunked path passes the decision made once on the whole blob
         (a chunk past the first never starts with ``<svg``); None = decide on ``data``."""
+        for rx in self._first_res:                  # a key in pieces: the first one alone is a "secret literal" or the value of `PRIVATE_KEY =`
+            data = self._mask_keys(rx, data, under_header=False)
         data = self._secret_scrub.apply(data)
         data = self._person_scrub.apply(data)
         for rx in self._rpc_key_res:                # recognised by the provider's host, which the next step masks
@@ -905,9 +938,10 @@ class Scrubber:
         if is_svg is None:
             is_svg = bool(self._svg_skip_names) and _looks_like_svg(data)
         for name, rx in self._other_pii:
-            if is_svg and name in self._svg_skip_names:
+            if is_svg and name in self._svg_skip_names or name == b"private_key_der" and b"-----" not in data:     # done above
                 continue
-            data = rx.sub(lambda m, _n=name: self._mask_whole(m, _n), data)
+            data = (self._mask_keys(rx, data, under_header=True) if name == b"private_key_der"
+                    else rx.sub(lambda m, _n=name: self._mask_whole(m, _n), data))
         # Cyrillic PII (fio_ru / ogrn_ru / kpp_ru / inn_ru): byte regexes cannot
         # match Cyrillic, so decode once (utf-8 → cp1251) and apply the str-mode
         # patterns, re-encoding in the same encoding (the masks are ASCII, so the
@@ -1005,6 +1039,29 @@ class Scrubber:
             self._note(name.decode(), raw[:64])
         return b"REDACTED_" + name.upper() + b"_" + hash12(self.salt, raw[:64]).encode()
 
+    def _mask_keys(self, rx: "re.Pattern[bytes]", data: bytes, under_header: bool) -> bytes:
+        """Private keys without a PEM header. The text of a match after the end of the key stays and is searched again. A key under its
+        header is left to the literal of the secret scanner, which takes the header as well; what the scanner missed goes in the late
+        pass (``under_header``), the header line is in the rotation journal already."""
+        out, at = [], 0
+        while True:
+            m = rx.search(data, at)
+            if m is None:
+                break
+            sign = data[m.start() - 1:m.start()] if m.start() and data[m.start() - 2:m.start() - 1] in (b"\n", b"") else b""
+            end = m.start() + max(1, key_end(m.group(), sign if sign in (b"+", b"-") else b""))
+            near = data[max(0, m.start() - 160):m.start()]; headed = b"-----" in near[-12:]
+            if headed and not under_header:
+                out.append(data[at:end])
+            else:
+                value = data[m.start():end]
+                header = next(iter(reversed(list(_PEM_LINE_RE.finditer(near)))), None)
+                if header is None or b"-----END" in near[header.end():]:
+                    self._note("private_key_der", value[:64])
+                out += [data[at:m.start()], b"REDACTED_PRIVATE_KEY_DER_" + hash12(self.salt, value[:64]).encode()]
+            at = end
+        return b"".join(out) + data[at:] if out else data
+
     def _mask_if_luhn(self, m: "re.Match[bytes]", name: bytes) -> bytes:
         """Mask a card-shaped match only if its digits pass Luhn; otherwise leave it
         (numeric DATA, not a card)."""
@@ -1022,6 +1079,8 @@ class Scrubber:
         if m.lastindex is None or m.group(1) is None:
             return whole
         val = m.group(1)
+        if val.startswith(b"REDACTED_PRIVATE_KEY_DER_"):        # masked (and journalled) by the first pass
+            return whole
         if b"deadbeefdeadbeef" in val and contains_mask(val.decode("latin-1")):       # the literal pass has already replaced this key
             return whole
         if template_check:
@@ -1179,6 +1238,9 @@ class Scrubber:
             if white is not None:
                 return white
         if b"\x00" in data[:8192] and not _decodes_as_text(data):
+            if holds_private_key(data):
+                self._note("key_store", data)
+                return b"REDACTED\n"
             return data
         if self._chunk_threshold and len(data) > self._chunk_threshold:
             try:

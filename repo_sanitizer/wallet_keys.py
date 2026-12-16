@@ -214,11 +214,15 @@ def _words(name: str) -> list:
     return [w.lower() for w in _WORDS_OF_NAME_RE.findall(name)]
 
 
+# `"docs/private-key-handling.md": "<sha256>"`: a manifest of files and their hashes (a1a5e40d)
+_FILE_NAME_RE = re.compile(r"(?i)\.(?:mdx?|txt|rst|adoc|html?|[cm]?[jt]sx?|py|go|rs|java|kts?|sol|cs|rb|php|json\d?|ya?ml|toml|s?css|sh|sql|png|svg|swift|cpp|vue|svelte|snap|lock)\Z")
+
+
 def _names_a_key(name: str, declared: str = "") -> bool:
     """`deployerPrivateKey`, `OWNER_KEY`, `deployerPk`. `pk` alone is a public key as often as a private one: Solidity keeps a private key in
     a `uint256` and a slot or a role in a `bytes32`."""
     words = _words(name)
-    if not words or _NOT_A_KEY.intersection(words):
+    if not words or _NOT_A_KEY.intersection(words) or _FILE_NAME_RE.search(name):
         return False
     if _SECRET_WORDS.intersection(words) or words[-1] == "sk":
         return True

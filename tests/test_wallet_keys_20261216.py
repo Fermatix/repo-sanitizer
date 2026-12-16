@@ -344,3 +344,12 @@ def test_the_path_of_a_translation_is_a_name():
         assert value not in production(f'apiToken = "{value}"'), value
     t = time.perf_counter(); production('token = "' + "a" * 300_000 + '.token!"'); production('token = "' + "aB" * 150_000 + '!"')
     assert time.perf_counter() - t < 6
+
+
+def test_the_hash_of_a_file_is_no_key():
+    """a1a5e40d: a manifest of documents and their sha256, one of them about private keys."""
+    for name in ("docs/security/private-key-handling.md", "src/wallet/privateKey.ts", "secrets.json", "PRIVATE_KEY.md", "owner_key.py", "wallet-secret.test.tsx"):
+        for text in (f'{{"{name}": "{key(21)}"}}', f"{name}: {key(21)}", f'"{name}" => "{key(21)}"'):
+            assert not list(W.find(text, "manifest.json")), text
+    for name in ("OWNER_PRIVATE_KEY", "keys/owner.key", "wallet.privateKey", "config.owner.secretKey", "private_key.main"):
+        assert [h.kind for h in W.find(f'{{"{name}": "{key(21)}"}}', "config.json")] == ["private_key"], name
