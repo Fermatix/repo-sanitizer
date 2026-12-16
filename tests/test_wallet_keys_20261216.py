@@ -107,6 +107,13 @@ def test_prose_word_lists_and_published_phrases_stay(text):
     'crypto.HexToECDSA("@")', 'SigningKey::from_bytes(&hex!("@"))', 'ECPair.fromPrivateKey(Buffer.from("@", "hex"))', "wallet.add('0x@')", "SIGNER_KEY: '0x@'",
     '{"address": "0x52908400098527886E0F7030069857D2E4169EE7", "privateKey": "@"}', "address,private key\n0x52908400098527886E0F7030069857D2E4169EE7,0x@",
     'networks: { main: { chainId: 1, accounts: ["0x@"] } }', "// hardhat\naccounts: [\n  '0x@', // one\n  '@',\n]", 'gasPrice: 1, accounts: process.env.K ? "a" : ["@"]', "PRIVATE_KEYS=0x@,0x@",
+    'const PRIVATE_KEYS: string[] = ["0x@", "0x@"]', 'let private_keys: &[&str] = &["@"]', 'var privateKeys = []string{"@", "@"}', 'let private_keys = vec!["@"]', 'uint256[2] memory privateKeys = [0x@, 0x@]',
+    'networks: { a: { accounts: process.env.K !== undefined ? [process.env.K] : ["0x@"] } }', 'networks: { a: { accounts: (process.env.PK !== undefined) ? [process.env.PK] : ["0x@", "0x@"] } }',
+    'networks: {a: 1}, accounts: isProd() ? ["0x@"] : ["0x@"],', 'const privateKeys = loadKeys() || ["0x@", "0x@"];', 'const privateKeys = Object.freeze(["0x@", "0x@"]);', 'const secretKeys = new Set(["@", "@"]);',
+    'const privateKeys = z.array(z.string()).parse(["0x@", "0x@"]);', 'privateKeys: [["@", "@"]]', 'networks: 1, accounts: [...base, "0x@"]', 'networks: 1, accounts: [process.env.PK, "0x@"]',
+    'networks: { a: { accounts:\n  process.env.K !== undefined\n    ? [process.env.K]\n    : ["0x@"] } }', 'privateKeys:\n  [\n    "@",\n    "@"\n  ]',
+    'PRIVATE_KEYS = ("@", "@")', 'private_keys:\n  - "@"\n  - "@"\n  - 0x@ # three\n  - @\n', "const privateKeys = [\n  '0x@',\n  '0x@',\n] as const",
+ 'networks: { a: { url: "u", chainId: 1, accounts: ["0x@"] } }',
     'import { ethers } from "ethers"\nconst WALLETS = ["0x@", "0x@"]', '// TODO move this to env\nchainId: 1, accounts: ["0x@"]', 'networks: { main: { url: u, accounts: ["0x@"] } }',
     'secret_key: &str = "@"', "ownerKey := \"@\"", "export BOT_PRIVATE_KEY='0x@'", "config.wallet.privateKey = '@'", '"private_keys": ["@",\n"@"]',
 ])
@@ -122,6 +129,9 @@ def test_a_key_in_a_context_is_found(text):
     'export const pk = "@"', '{"pk": "@"}', "user_pk = '@'", "bytes32 internal constant OWNER_KEY = 0x@;", "bytes32 private constant _ADMIN_KEY = 0x@;", "accountCacheKey: '@'", "MAIN_KEY = '@'",
     'accounts: ["0x@"]', 'const signers = ["0x@"]', '// sui, ethers\nconst wallets = ["0x@"]', 'getWallet("0x@")', 'trackWallet("0x@")', 'api.wallet("0x@")', 'expected_shared_secret = "@"',
     'secret_version = "@"', 'encryptedPrivateKey: "@"', "0x52908400098527886E0F7030069857D2E4169EE7,0x@\n", "0x@\n0x@\n", "@", "@\n\n@\n", 'getPublicKey("@")', 'map.from_key("@")',
+    'hashes:\n  - "@"\n  - "@"\n', 'networks: 1, accounts:a,hashes:["@","@"]', 'var secretKey=f(1);g(["@","@"])', 'sk=1;T=["@","@"]', '{privateKey:x,points:[["@","@"]]}', 'if (a.secret) { run(["@"]) }',
+    'SECRET_KEY = os.environ["SECRET_KEY"]\nALLOWED_HASHES = [\n  "@",\n  "@",\n]', 'const privateKey = process.env.PK\nconst digests = ["@", "@"]', 'private_key = read()\nx = 1\nroots = ["@"]',
+    'secretKey=a\nT=[["@","@"]]', 'secret = ("sha256", "@")', 'private_key:\n  file: a\ndigests:\n  - "@"\n  - "@"\n',
     'storageKeys: ["0x@"]', '"0x52908400098527886E0F7030069857D2E4169EE7": "0x@",', "@  dist/app.js\n", "a @ b", 'proof: ["0x@", "0x@"]', 'hash("0x@")', "bytes32 root = 0x@;", "privateKeyHash: '@'",
     "PRIVATE_KEY=0x" + "0" * 63 + "1", "PRIVATE_KEY=0x" + "1" * 64, "PRIVATE_KEY=0x" + "0123456789abcdef" * 4, "PRIVATE_KEY=0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
     'accounts: ["0x4f3edf983ac636a65a842ce7c78d9aa706d3b113bce9c46f30d7d21715b23b1d"]', "PRIVATE_KEY=0x@ab", "new Wallet(process.env.PRIVATE_KEY)", 'receipts["0x@"]', 'Digest = hex"@";',
@@ -151,6 +161,13 @@ def test_a_file_of_bare_values_needs_a_name(path, ours):
     a, b = key(1), key(2)
     assert found(f"0x{a}\n{b}\n", path) == (["0x" + a, b] if ours else []), path
     assert found(f"0x52908400098527886E0F7030069857D2E4169EE7,{a}\n", path) == ([a] if ours else []), path
+
+
+@pytest.mark.parametrize("head", ["module.exports={doubles:{step:4,points:[[", "points: [[", "x=[", "}]);var t=[", "f(e,[", "points:["])
+@pytest.mark.parametrize("before", ['var o={secret:e,privateKey:n};', 'a.privateKey=b,', 'web3.accounts=[];', 'PRIVATE_KEYS:[a],', 'secret:function(e){return e},'])
+def test_a_list_belongs_to_the_nearest_name(before, head):
+    rows = ",".join(f'["{key(i)}","{key(i + 50)}"]' for i in range(20)).lstrip("[") if "[[" in head else ",".join(f'"{key(i)}"' for i in range(20))
+    assert found(before + head + rows + "]}") == [], (before, head)
 
 
 def test_word_lists_in_rows_are_not_phrases():
@@ -280,7 +297,7 @@ def test_what_looks_generated(value, random):
 
 @pytest.mark.parametrize("text", [
     "word " * 400_000, '"abc", ' * 300_000, "[" * 1_000_000, "1," * 1_000_000, "[" + "1, " * 700_000, "0x" + "a" * 2_000_000, (key(1) + "\n") * 30_000, (key(1) + " ") * 30_000,
-    'chainId accounts: [' + f'"0x{key(1)}", ' * 25_000 + "]", "\n".join(WORDS) * 120, "1. a\n" * 300_000, "ripple\n" * 400_000, key(1) * 2 + " " + (key(1) + key(2) + "\n") * 20_000, "K" * 2_000_000,
+    'chainId accounts: [' + f'"0x{key(1)}", ' * 25_000 + "]", "\n".join(WORDS) * 120, "1. a\n" * 300_000, "ripple\n" * 400_000, key(1) * 2 + " " + (key(1) + key(2) + "\n") * 20_000, "K" * 2_000_000, "secret:1,points:[" + f'["{key(1)}","{key(2)}"],' * 12_000 + "]", "[" * 400_000 + f'"{key(1)}"', f'a[1]=["{key(1)}"];' * 15_000, f'(["{key(1)}"' * 15_000, "private_keys:\n" + f"  - {key(1)}\n" * 20_000,
     (W._b58encode(hashlib.sha512(b"q").digest()) + "\n") * 15_000, "private key " * 200_000, "--private-key " * 150_000, "new Wallet(" * 200_000, "0x52908400098527886E0F7030069857D2E4169EE7," * 50_000, "5" * 2_000_000, f'a("0x{key(1)}"); ' * 25_000, "a: " * 700_000 + key(1), " ".join(WORDS) * 120, ("[" + "7," * 63 + "7]") * 10_000,
     "abandon " * 250_000, '"' + " " * 1_000_000 + '"', "zoo\t \t" * 300_000,
 ])

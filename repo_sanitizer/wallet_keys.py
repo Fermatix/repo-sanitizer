@@ -181,10 +181,12 @@ _PARSED_RE = re.compile(r"""["']\s{0,8}\)?\s{0,8}\.parse::<\s?(?:\w+::)*(?:Local
 _FLAG_RE = re.compile(r"""(?<![\w-])--?(?:[a-z0-9]{1,16}-){0,3}(?:private|secret|priv)[-_]?keys?(?:[ \t]{1,4}|=)["']?\Z""", re.IGNORECASE)
 _PROSE_RE = re.compile(r"""(?<![A-Za-z])(?:private|secret) keys?[ \t]{0,3}["'`*]{0,3}[ \t]{0,3}(?:[:=-]|is)[ \t]{0,3}["'`*]{0,3}\Z""", re.IGNORECASE)
 _NAME = r"""([A-Za-z_$][\w$.\-]{0,79})["'`]?\]?\s{0,8}(?::\s{0,8}([\w<>\[\]&' ]{1,40}?)\s{0,8})?(?::=|=>|[:=])\s{0,12}"""
-_NAME_RE = re.compile(r"(?<![\w$.\-])" + _NAME + r"""(?:&?[A-Za-z_][\w.:!]{0,40}\(\s{0,8}){0,2}&?[bh]?["'`]?\Z""")
+_NAME_RE = re.compile(r"(?<![\w$.\-])" + _NAME + r"""(?:(?:&?[A-Za-z_][\w.:!]{0,40})?\(\s{0,8}){0,2}&?[bh]?["'`]?\Z""")
 _LIST_NAME_RE = re.compile(r"(?<![\w$.\-])" + _NAME)
+_GROUP_RE = re.compile(r"\[[^\[\]()]*+\]|\([^\[\]()]*+\)")          # `string[]`, `&[&str] = &[`, `[process.env.KEY]`, `isProd()`
+_YAML_LIST_RE = re.compile(r"""(?<![\w.\-])([A-Za-z_][\w.\-]{0,79})["']?:[ \t]{0,4}\r?\n(?:[ \t]{0,40}-[ \t][^\n]{0,90}\n){0,2}[ \t]{0,40}-[ \t]{1,4}["']?\Z""")
 _SOLIDITY_RE = re.compile(r"(bytes32|uint256)[ \t]+(?:(?:public|private|internal|constant|immutable)[ \t]+)*\Z")
-_ITEM_GAP_RE = re.compile(r"""["'`]?\s{0,20},\s{0,40}(?:(?://|\#)[^\n]{0,200}\n\s{0,40}){0,4}["'`]?\Z""")
+_ITEM_GAP_RE = re.compile(r"""["'`]?\s{0,20},\s{0,40}(?:(?://|\#)[^\n]{0,200}\n\s{0,40}){0,4}["'`]?\Z|["']?[ \t]{0,20}(?:\#[^\n]{0,200})?\r?\n[ \t]{0,40}-[ \t]{1,4}["']?\Z""")
 _PAIR_BEFORE_RE = re.compile(r"""(?:\A|\n)[ \t]{0,20}["']?0x[0-9a-fA-F]{40}["']?[ \t]{0,4}[,;|\t :][ \t]{0,4}["']?\Z""")
 _PAIR_AFTER_RE = re.compile(r"""["']?[ \t]{0,4}(?:[,;|\t :][ \t]{0,4}["']?0x[0-9a-fA-F]{40}["']?)?[ \t]{0,4}[,;]?[ \t]{0,20}(?:\r?\n|\Z)""")
 _KEY_FILE_RE = re.compile(r"\s*+(?:(?:0[xX])?[0-9a-fA-F]{64}(?:\s++|\Z))++\Z")
@@ -233,6 +235,26 @@ def _is_sample(digits: str) -> bool:
         or any(h == h[:p] * (64 // p) for p in (8, 16))
 
 
+def _list_name(before: str) -> Optional[str]:
+    """The name of the list a value stands in: `accounts: isProd() ? […] : [a, "0x…`. Only that one: in a minified file `secret:` of another
+    object stands on the same line as the table of curve points of the elliptic library (5f5ec851)."""
+    text = before.replace("[]string{", "[")             # Go
+    for _ in range(3):
+        text = _GROUP_RE.sub("", text)
+    start = text.rfind("[")
+    if start < 0 or any(c in text[start:] for c in ";{}"):
+        return None
+    while text[:start].rstrip()[-1:] in ("[", "("):      # `[["…`, `Object.freeze(["…`
+        start = len(text[:start].rstrip()) - 1
+    head = text[:start]
+    head = head[max(map(head.rfind, ";{},")) + 1:]
+    for line in reversed(head.split("\n")):              # the nearest line with a name: `SECRET_KEY = x` above `HASHES = [` is another statement
+        names = [n.group(1) for n in _LIST_NAME_RE.finditer(line)]
+        if names:
+            return next((n for n in names if _names_a_key(n)), names[0])
+    return None
+
+
 def _private_keys(text: str, path: str) -> Iterator[Hit]:
     facts: dict = {}
 
@@ -258,10 +280,12 @@ def _private_keys(text: str, path: str) -> Iterator[Hit]:
             if name is not None:
                 solidity = _SOLIDITY_RE.search(before, 0, name.start(1))
                 row = _names_a_key(name.group(1), solidity.group(1) if solidity else (name.group(2) or "").strip())
-        if not row and before.rstrip("\"'` \t\r\n").endswith("["):
-            line = before[before.rfind("\n", 0, len(before.rstrip("\"'` \t\r\n["))) + 1:]
-            row = any(_names_a_key(n.group(1)) or _words(n.group(1))[-1:] in (["accounts"], ["wallets"], ["signers"]) and not _NOT_A_KEY.intersection(_words(n.group(1))) and evm()
-                      for n in _LIST_NAME_RE.finditer(line))
+        if not row:
+            owner = _list_name(before)
+            row = owner is not None and (_names_a_key(owner) or _words(owner)[-1:] in (["accounts"], ["wallets"], ["signers"]) and not _NOT_A_KEY.intersection(_words(owner)) and evm())
+        if not row:
+            block = _YAML_LIST_RE.search(before)
+            row = block is not None and _names_a_key(block.group(1))
         in_row, last_end = row, e
         found = row or any(rx.search(before) for rx in (_CALL_RE, _FLAG_RE, _TYPED_RE, _PROSE_RE)) or _PARSED_RE.match(text, e, e + 120) is not None
         if not found and _PAIR_BEFORE_RE.search(before) and _PAIR_AFTER_RE.match(text, e):
