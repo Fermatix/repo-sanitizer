@@ -398,6 +398,16 @@ _MASK_TOKEN_RE = re.compile(
 )
 
 
+# The same-shape replacements of wallet secrets (``wallet_keys.same_shape``). Here, not there: the key scanner's allow list reads them too.
+WALLET_MASK_PATTERNS = (
+    r"(?:deadbeef){6}dead[0-9a-f]{12}",
+    r"(?:abandon[\W\d]{1,12}){9}",
+    r"5TDjQ1E6gk2iHD9FrF32YUuzk4vGRu|5KWMcKxLvqmxBP5u6GcycvpJUdcA|L4gZxvfGxeHQYpUcvFwnuaXn8xaB|93GzC4mtX4r69SbBicWtVXNG8Hxs|cV3ZRqf8PhyfiFwtJfkvGu2qmBsa",
+    r"(?:222\s*,\s*173\s*,\s*190\s*,\s*239\s*,\s*){4}",
+)
+_WALLET_MASK_RE = re.compile("|".join(WALLET_MASK_PATTERNS))
+
+
 def contains_mask(value: str) -> bool:
     """True if ``value`` already contains one of our redaction placeholders.
 
@@ -405,7 +415,7 @@ def contains_mask(value: str) -> bool:
     (``postgres://<hash>.example.invalid``, ``apiKey="REDACTED_<hash>"``) keeps the
     pattern shape, so without this guard the same pattern re-fires on the masked
     value and the gate never reaches zero."""
-    return ".example.invalid" in value or bool(_MASK_TOKEN_RE.search(value))
+    return ".example.invalid" in value or bool(_MASK_TOKEN_RE.search(value)) or bool(_WALLET_MASK_RE.search(value))
 
 
 # ──────────────────────────────────────────────────────────────────────────────

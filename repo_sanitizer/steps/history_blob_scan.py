@@ -48,6 +48,7 @@ def build_history_detectors(rulepack: Rulepack) -> list[Detector]:
     from repo_sanitizer.detectors.endpoint import EndpointDetector
     from repo_sanitizer.detectors.legal_id import RuLegalIdDetector
     from repo_sanitizer.detectors.requisites import RuRequisitesDetector
+    from repo_sanitizer.detectors.wallet import WalletKeyDetector
     from repo_sanitizer.steps.scan import build_brand_terms
 
     brand_terms, keep = build_brand_terms(rulepack)
@@ -57,6 +58,7 @@ def build_history_detectors(rulepack: Rulepack) -> list[Detector]:
         detectors.append(RegexPIIDetector(rulepack.pii_patterns, keep=keep))
     detectors.append(RuLegalIdDetector())
     detectors.append(RuRequisitesDetector())      # КПП / accounts / лицевой счёт next to a valid ИНН (2026-09-03)
+    detectors.append(WalletKeyDetector())         # seed phrases, 32-byte private keys, ed25519 pairs (2026-12-16)
     if brand_terms:
         detectors.append(DictionaryDetector({"brands": brand_terms}, keep=keep))
     domain_list = rulepack.dictionaries.get("domains", [])

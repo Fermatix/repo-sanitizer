@@ -37,7 +37,9 @@ from typing import Callable, Optional, Union
 # Single source of truth for "which IP is worth redacting". endpoint imports only
 # stdlib + the lightweight detectors.base, so this is safe to import inside the
 # git-filter-repo subprocess (where Scrubber is instantiated).
+from repo_sanitizer import wallet_keys
 from repo_sanitizer.buildsafe import (
+    contains_mask,
     doc_ipv4,
     doc_ipv6,
     in_unity_id_context,
@@ -413,6 +415,15 @@ _PHONE_KEYED_NAMES = frozenset({"phone_ru_keyed"})
 _DECODED_GROUPED = _GROUPED_SECRET_NAMES | _RAW_GROUPED_NAMES
 
 
+def _literal_mask(salt: bytes, value: str, prefix: str) -> bytes:
+    """``<prefix><hash>``; a seed phrase or a 32-byte key becomes another one of the same shape, so `uint256 pk = 0x…;` still compiles."""
+    if prefix == "REDACTED_":
+        shaped = wallet_keys.same_shape(salt, value)
+        if shaped is not None:
+            return shaped.encode()
+    return (prefix + hash12(salt, value.encode("utf-8"))).encode()
+
+
 def _literal_repl(salt: bytes, values, prefix: str) -> list[tuple[object, bytes]]:
     """Build (matcher, mask) replacements for literal scrubbing.
 
@@ -429,7 +440,7 @@ def _literal_repl(salt: bytes, values, prefix: str) -> list[tuple[object, bytes]
     """
     out: list[tuple[object, bytes]] = []
     for v in sorted({s for s in (values or []) if s}, key=len, reverse=True):
-        mask = (prefix + hash12(salt, v.encode("utf-8"))).encode()
+        mask = _literal_mask(salt, v, prefix)
         if v.isdigit():
             # a legal id / account number (RuLegalIdDetector, RuRequisitesDetector): DIGIT-boundaried, or the
             # ИНН 7707083893 masks the head of the unrelated order number 77070838930000 → "REDACTED_…0000"
@@ -465,6 +476,15 @@ _SECRET_JOURNAL_MAX = 20_000
 _WORDS_RE = re.compile(r"[^\W\d_]+(?:[\s'’.,:;!?…()/-]+(?:[^\W\d_]+|\Z))*")
 
 
+_SAMPLE_RUN_RE = re.compile(rb"0123|1234|abcd|(.)\1{3}", re.IGNORECASE)
+
+
+def _looks_generated(value: bytes) -> bool:
+    """Random characters of a key generator: nobody types them as a sample, not even in an `.env.example`."""
+    return any(len(set(run)) >= 10 and sum(c in b"0123456789" for c in run) >= 3 and not _SAMPLE_RUN_RE.search(run)
+               for run in re.findall(rb"[A-Za-z0-9]{16,}", value))
+
+
 def _reads_like_words(value: bytes) -> bool:
     """`Password`, `Пароль`, `Enter your password`: a label or a sample under a password-named key. Masked all the same, but the
     rotation list names it apart from real credentials (773 translation labels of one repo buried its one live key, f74956df).
@@ -478,6 +498,7 @@ def _reads_like_words(value: bytes) -> bool:
     return all(len(w) <= (11 if w.isascii() else 24) and (w[1:].islower() or w.isupper() or len(w) == 1) for w in re.findall(r"[^\W\d_]+", text))
 
 
+_HEX64_RUN = re.compile(rb"(?<![0-9a-fA-F])[0-9a-fA-F]{64}(?![0-9a-fA-F])")
 _DIGIT_RUN = re.compile(rb"(?<!\d)\d+(?!\d)")                       # a maximal digit run
 _WORD_RUN = re.compile(rb"(?<![A-Za-z0-9_])[A-Za-z0-9_]+(?![A-Za-z0-9_])")  # a maximal identifier run
 
@@ -545,9 +566,13 @@ class LiteralScrubber:
         self.digits: dict[bytes, bytes] = {}
         self.idents: dict[bytes, bytes] = {}
         self.raw: list[tuple[bytes, bytes]] = []
+        self.hex_keys: dict[bytes, tuple[bytes, bytes]] = {}        # 64 digits in lower case -> (their replacement, the mask the journal knows)
         for v in sorted({s for s in (values or []) if s}, key=len, reverse=True):
-            mask = (prefix + hash12(salt, v.encode("utf-8"))).encode()
-            if v.isdigit():
+            mask = _literal_mask(salt, v, prefix)
+            digits = wallet_keys.hex_key(v) if prefix == "REDACTED_" else None
+            if digits is not None:                  # every spelling of the key: with and without 0x, in capitals (review of 1.5.84)
+                self.hex_keys.setdefault(digits.encode(), (wallet_keys.hex_replacement(salt, digits).encode(), mask))
+            elif v.isdigit():
                 self.digits[v.encode()] = mask
             elif is_identifier(v):
                 self.idents[v.encode()] = mask
@@ -557,7 +582,7 @@ class LiteralScrubber:
                         self.raw.append((v.encode(enc), mask))
                     except UnicodeEncodeError:
                         pass
-        self.count = len(self.digits) + len(self.idents) + len(self.raw)
+        self.count = len(self.digits) + len(self.idents) + len(self.raw) + len(self.hex_keys)
 
     def apply(self, data: bytes) -> bytes:
         if not self.count:
@@ -567,6 +592,17 @@ class LiteralScrubber:
                 data = data.replace(raw, mask)
                 if self.on_hit is not None:
                     self.on_hit(mask)
+        if self.hex_keys:
+            hex_keys, hit = self.hex_keys, self.on_hit
+
+            def _hex(m):
+                got = hex_keys.get(m.group(0).lower())
+                if got is None:
+                    return m.group(0)
+                if hit is not None:
+                    hit(got[1])
+                return got[0]
+            data = _HEX64_RUN.sub(_hex, data)
         if self.idents:
             idents, on_hit = self.idents, self.on_hit
 
@@ -627,7 +663,7 @@ class Scrubber:
         self._where = ""
         self._secret_names: set[str] = set()                    # patterns of category SECRET
         self._rx_name: dict[re.Pattern, str] = {}
-        self._cred_masks = {("REDACTED_" + hash12(salt, v.encode("utf-8"))).encode(): _reads_like_words(v.encode("utf-8"))
+        self._cred_masks = {_literal_mask(salt, v, "REDACTED_"): (hash12(salt, v.encode("utf-8")), v.encode("utf-8"))
                             for v in (credential_literals or []) if v}
         # rulepack policy `blank_raster_images`: every png/jpeg/gif/webp/bmp/ico/tiff blob (by magic bytes) becomes a
         # white image of the same format and size — no logo, photo, map screenshot or EXIF/XMP ships; SVG is text
@@ -775,20 +811,21 @@ class Scrubber:
         """Record a masked credential. ``value`` is hashed the way its mask is, so a line of the list can be found in the result."""
         if len(value) < 3 or b"REDACTED" in value:
             return
-        self._note_hash(kind, hash12(self.salt, value), _reads_like_words(value))
+        self._note_hash(kind, hash12(self.salt, value), value)
 
     def _note_mask(self, mask: bytes) -> None:
-        words = self._cred_masks.get(mask)
-        if words is not None:
-            self._note_hash("secret_scanner", mask[len(b"REDACTED_"):].decode(), words)
+        got = self._cred_masks.get(mask)
+        if got is not None:
+            self._note_hash("secret_scanner" if mask.startswith(b"REDACTED_") else "wallet_key", *got)
 
-    def _note_hash(self, kind: str, digest: str, words: bool) -> None:
+    def _note_hash(self, kind: str, digest: str, value: bytes) -> None:
         e = self._secrets_seen.get((kind, digest))
         if e is None:
             if len(self._secrets_seen) >= _SECRET_JOURNAL_MAX:
                 self._secrets_dropped += 1
                 return
-            e = self._secrets_seen[(kind, digest)] = {"kind": kind, "hash": digest, "words": words, "where": []}
+            e = self._secrets_seen[(kind, digest)] = {"kind": kind, "hash": digest, "where": [], "random": _looks_generated(value),
+                                                         "words": kind != "wallet_key" and _reads_like_words(value)}
         if len(e["where"]) < 6 and self._where not in e["where"]:
             e["where"].append(self._where)
 
@@ -985,6 +1022,8 @@ class Scrubber:
         if m.lastindex is None or m.group(1) is None:
             return whole
         val = m.group(1)
+        if b"deadbeefdeadbeef" in val and contains_mask(val.decode("latin-1")):       # the literal pass has already replaced this key
+            return whole
         if template_check:
             try:
                 if is_template(val.decode("utf-8")):
@@ -1004,6 +1043,8 @@ class Scrubber:
         if m.lastindex is None or m.group(1) is None:
             return whole
         s, e = m.start(1) - m.start(0), m.end(1) - m.start(0)
+        if "deadbeefdeadbeef" in m.group(1) and contains_mask(m.group(1)):
+            return whole
         if name in _PHONE_KEYED_NAMES:
             quoted = s > 0 and whole[s - 1] in "\"'"
             mask = _PHONE_MASK.decode() if quoted or m.group(1).startswith("+") else _PHONE_MASK_INT

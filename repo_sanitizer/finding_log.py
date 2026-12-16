@@ -35,7 +35,7 @@ from repo_sanitizer.detectors.base import Category, Finding
 
 # detectors whose matched VALUES a later step reads (literal collection for the history rewrite and the ref scrubber)
 VALUE_DETECTORS: frozenset[str] = frozenset({
-    "SecretsDetector", "EndpointDetector", "RuLegalIdDetector", "RuRequisitesDetector", "NERDetector",
+    "SecretsDetector", "EndpointDetector", "RuLegalIdDetector", "RuRequisitesDetector", "NERDetector", "WalletKeyDetector",
 })
 
 HISTORY_REPORT_MAX_ROWS_DEFAULT = 1_000_000

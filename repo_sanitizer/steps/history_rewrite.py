@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import repo_sanitizer
+from repo_sanitizer import wallet_keys
 from repo_sanitizer.detectors.secrets import is_public_chain_constant, looks_like_code_expression
 from repo_sanitizer.context import RunContext
 from repo_sanitizer.detectors.secrets import (
@@ -189,6 +190,7 @@ def _collect_secret_literals(ctx: RunContext, credentials: set[str] | None = Non
     """
     secrets: set[str] = set()
     scanned: set[str] = set()
+    wallet: set[str] = set()            # seed phrases and private keys: proved or named by the detector, no identifier filter
     finding_sources = (
         list(getattr(ctx, "pre_findings", []) or [])
         + list(getattr(ctx, "history_blob_pre_findings", []) or [])
@@ -200,7 +202,7 @@ def _collect_secret_literals(ctx: RunContext, credentials: set[str] | None = Non
         # Scrubber does not re-apply, so its exact-digit findings are collected as
         # literals here to be masked across history (the regex inn/ogrn/kpp/fio
         # patterns are re-applied by the Scrubber via pii_pattern_defs).
-        if val and det in ("SecretsDetector", "EndpointDetector", "RuLegalIdDetector", "RuRequisitesDetector"):
+        if val and det in ("SecretsDetector", "EndpointDetector", "RuLegalIdDetector", "RuRequisitesDetector", "WalletKeyDetector"):
             # A public-IP endpoint is masked to a VALID documentation-range IP by
             # the scrubber's public-IP pass; collecting it as an exact literal would
             # instead stamp REDACTED_<hash> over it (a non-IP that breaks a
@@ -211,8 +213,10 @@ def _collect_secret_literals(ctx: RunContext, credentials: set[str] | None = Non
             except ValueError:
                 pass
             secrets.add(val)
-            if det == "SecretsDetector":
+            if det in ("SecretsDetector", "WalletKeyDetector"):
                 scanned.add(val)
+            if det == "WalletKeyDetector":
+                wallet.update((val, *wallet_keys.spellings(val)))
 
     work = str(ctx.work_dir)
     try:
@@ -245,7 +249,7 @@ def _collect_secret_literals(ctx: RunContext, credentials: set[str] | None = Non
     # a gitleaks generic hit on SOURCE CODE (`settings.WEBDEV_SDK_API_KEY`, `os.environ.get`) is not a literal to scrub:
     # stamped byte-exact over every use it broke three identifiers in 5d5c9b5c
     secrets = {v for v in secrets if not looks_like_code_expression(v)}
-    literals = _filter_literals(work, [s for s in secrets if len(s) >= 5], secret=True)
+    literals = _filter_literals(work, [s for s in secrets - wallet if len(s) >= 5], secret=True) + sorted(wallet, key=len, reverse=True)
     if credentials is not None:
         credentials.update(v for v in literals if v in scanned)
     return literals

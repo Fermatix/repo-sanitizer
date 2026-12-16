@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from repo_sanitizer.buildsafe import WALLET_MASK_PATTERNS
 from repo_sanitizer.detectors.base import (
     Category,
     Detector,
@@ -35,6 +36,7 @@ _MASK_ALLOWLIST_REGEXES = (
     r"\bAuthor_[0-9a-fA-F]{12}\b",
     r"\b(?:user|author)_[0-9a-fA-F]{12}@example\.invalid\b",
     r"\b[0-9a-fA-F]{8}\.example\.invalid\b",
+    *WALLET_MASK_PATTERNS,
 )
 
 

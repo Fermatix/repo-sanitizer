@@ -258,6 +258,11 @@ UNIVERSAL_URL_HOSTS = frozenset({
     "hardhat.org", "trufflesuite.com", "etherscan.io", "bscscan.com", "polygonscan.com", "arbiscan.io", "basescan.org", "snowtrace.io",
     "ftmscan.com", "tronscan.org", "trongrid.io", "binance.org", "binance.com", "coingecko.com", "coinmarketcap.com", "metamask.io",
     "uniswap.org",
+    # relays and block builders of the MEV market, toolchains, networks and oracles (4c10d0a0). No one of them gives a customer a subdomain.
+    "flashbots.net", "beaverbuild.org", "titanbuilder.xyz", "builder0x69.io", "rsync-builder.xyz", "blxrbdn.com", "blocknative.com", "getfoundry.sh",
+    "avax.network", "polygon.technology", "polygon-rpc.com", "base.org", "optimism.io", "arbitrum.io", "scroll.io", "linea.build", "zksync.io",
+    "starknet.io", "soniclabs.com", "publicnode.com", "chainlist.org", "chain.link", "thegraph.com", "pyth.network", "llama.fi", "dexscreener.com",
+    "1inch.io", "1inch.dev", "jup.ag", "jito.wtf", "hyperliquid.xyz", "toncenter.com", "tonapi.io", "walletconnect.com", "walletconnect.org",
 })
 
 # EXACT hosts (no subdomain match): their PARENT domain is multi-tenant, so only this one host is kept —
