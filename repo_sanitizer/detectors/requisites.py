@@ -13,12 +13,16 @@ Rule: the file must contain ≥ 1 checksum-valid ИНН/ОГРН. Then flag
     schet, лицевой счёт, р/с, к/с, …) anywhere in the file.
 Runs that are themselves valid legal ids are left to ``RuLegalIdDetector``. Zone-free, like the anchor
 detector (the misses were bare ints in .py fixtures and HTML text in .php).
+
+Object ids of Unity files are neither anchors nor siblings (37516fcb, 2026-12-16): one id in eleven passes the ИНН checksum, and every
+9-digit id around it became a literal to mask in the whole history (1446 findings in scenes).
 """
 from __future__ import annotations
 
 import re
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 
+from repo_sanitizer.buildsafe import in_unity_id_context
 from repo_sanitizer.detectors.base import (
     Category,
     Detector,
@@ -46,7 +50,8 @@ class RuRequisitesDetector(Detector):
 
     def detect(self, target: ScanTarget) -> list[Finding]:
         content = target.content
-        anchors = [m.start(1) for m in _DIGIT_RUN.finditer(content) if is_valid_ru_legal_id(m.group(1))]
+        anchors = [m.start(1) for m in _DIGIT_RUN.finditer(content) if is_valid_ru_legal_id(m.group(1))
+                   and not in_unity_id_context(content, m.start(1))]
         if not anchors:
             return []
         line_starts = [0] + [i + 1 for i, c in enumerate(content) if c == "\n"]
@@ -75,7 +80,8 @@ class RuRequisitesDetector(Detector):
             if is_valid_ru_legal_id(value) or (start, end) in seen:
                 continue
             ln = line_of(start)
-            near = any(abs(ln - a) <= WINDOW for a in anchor_lines)
+            i = bisect_left(anchor_lines, ln - WINDOW)
+            near = i < len(anchor_lines) and anchor_lines[i] <= ln + WINDOW
             # Only the nearest preceding key on this line may vouch for the
             # number, and only when separators occur between the two. Passing
             # bounds to fullmatch also avoids copying a potentially huge prefix.
@@ -85,7 +91,7 @@ class RuRequisitesDetector(Detector):
                 and key_spans[key_index][0] >= line_starts[ln]
                 and _SEP.fullmatch(content, key_ends[key_index], start) is not None
             )
-            if not ((near and len(value) in (9, 20)) or keyed):
+            if not ((near and len(value) in (9, 20)) or keyed) or in_unity_id_context(content, start):
                 continue
             seen.add((start, end))
             findings.append(

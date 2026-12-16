@@ -204,6 +204,53 @@ def test_the_same_numbers_outside_unity_keys_are_masked():
     assert len(RuLegalIdDetector().detect(ScanTarget(file_path="a", content=text))) == 2
 
 
+SCENE, META = "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!1 &5\nGameObject:\n", "fileFormatVersion: 2\nguid: 0a\n"
+UNITY_FIELDS = [
+    (SCENE, "  hashCode: -@\n"), (SCENE, "  m_HashCode: @\n"), (SCENE, "  materialHashCode: -@\n"), (SCENE, "  m_TextStyleHashCode: @\n"),
+    (SCENE, "  randomSeed: @\n"), (SCENE, "  UniqueID: -@\n"), (SCENE, "  references:\n    rid: @\n"), (SCENE, "    - rid: @\n"),
+    (META, "  - first:\n      213: -@\n    second: a_0\n"), (SCENE, "      propertyPath: randomSeed\n      value: -@\n"),
+    (SCENE, "      propertyPath: m_textInfo.materialHashCode\r\n      value: @\n"), (SCENE, "      propertyPath: items.Array.data[3].UniqueID\n      value: @\n"),
+    (SCENE, "    - path: @\n      attribute: 1\n"), (SCENE, "    - path: 5\n      attribute: @\n"),
+    (META, "    nameFileIdTable:\n      hero_0: 5\n      big hero_1: -@\n  spritePackingTag: \n"), ("﻿" + META, "    nameFileIdTable:\n      hero_0: @\n")]
+NUMBERS = ["1655123453", "4111111111111111", "79991234567", "89991234567"]
+
+
+def leaks(text):
+    content = ScanTarget(file_path="a.yaml", content=text)
+    return [f.matched_value for f in RuLegalIdDetector().detect(content) + regex_findings(text)]
+
+
+@pytest.mark.parametrize("number", NUMBERS)
+@pytest.mark.parametrize("head, body", [("", "  mainObjectFileID: @\n"), ("", "  mainObjectFileID: -@\n"), ("", "  m_SortingLayerID: -@\n"),
+                                        ("", "  m_ComponentGlyphIDs: @\n")] + UNITY_FIELDS)
+def test_unity_hashes_seeds_and_overrides_survive(head, body, number):
+    text = head + body.replace("@", number)
+    assert scrub(text, secret_literals=[number]) == text and leaks(text) == []
+
+
+@pytest.mark.parametrize("number", NUMBERS)
+@pytest.mark.parametrize("text", [b for _h, b in UNITY_FIELDS] + [
+    '{"UniqueID": @, "name": "x"}', "Create(UniqueID: @, name: x)", "\nrid: @\n", "2026-01-01 INFO\nrid: @ user=1\n", "phones:\n  first:\n    1: @\n",
+    '{"hashCode": @}', "\nrandomSeed: @\n", "contact:\n  propertyPath: owner.UniqueID\n  value: @\n", "#" + SCENE + "  UniqueID: @\n",
+    SCENE + "  m_Text: @\n", SCENE + "      propertyPath: m_text\n      value: @\n", SCENE + "      propertyPath: phone\n      value: @\n",
+    SCENE + "  grid: @\n", SCENE + "  randomSeed: 5\n  phone: @\n", SCENE + "      propertyPath: randomSeed\n      note: a\n      value: @\n",
+    META + "    nameFileIdTable:\n      a_0: 5\n  phone: @\n", META + "    nameFileIdTable:\n      a_0: 5\n  user:\n      phone: @\n", META + "      phone: @\n"])
+def test_the_same_numbers_elsewhere_are_masked(text, number):
+    out = scrub(text.replace("@", number), secret_literals=[number])
+    assert number not in out
+    assert leaks(out) == []
+
+
+def test_unity_context_is_fast():
+    import time
+    table = META + "    nameFileIdTable:\n" + "".join(f"      hero_{i}: 1655123453\n" for i in range(3000))
+    seeds = SCENE + "  randomSeed: 1655123453\n" * 100_000
+    other = SCENE + "      a: 1655123453\n" * 100_000
+    for text in (table, seeds, other):
+        t = time.time(); out = scrub(text, secret_literals=["1655123453"])
+        assert time.time() - t < 8 and (out == text) is (text is not other)
+
+
 def test_unity_context_works_on_str_and_bytes():
     s = "a: {fileID: 123"
     assert in_unity_id_context(s, len(s) - 3) and in_unity_id_context(s.encode(), len(s) - 3)

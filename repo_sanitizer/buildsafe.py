@@ -317,11 +317,29 @@ def userinfo_secrets(userinfo: str, host_is_variable: bool = False) -> "list[tup
 # Luhn; a 10-digit one is a checksum-valid ИНН one time in eleven. Masked, the reference no longer resolves: 22k–112k markers per
 # project at HEAD, every scene and prefab broken (cb3bc525, 980c34f2, 93e29dfa, dba729aa). Key-scoped on purpose: the same
 # number anywhere else in the file (a phone in `m_Text`, a card in a JSON asset) is still masked.
-_UNITY_ID_CTX = (r"(?:(?<![A-Za-z0-9_])(?:fileID|internalID|m_FileID|m_PathID|m_LocalIdent(?:if|f)ierInFile)(?:\\?[\"'])?[ \t]*:[ \t]*-?"
+_UNITY_ID_CTX = (r"(?:(?<![A-Za-z0-9_])(?:fileID|mainObjectFileID|internalID|m_FileID|m_PathID|m_LocalIdent(?:if|f)ierInFile|m_SortingLayerID"
+                 r"|m_ComponentGlyphIDs)(?:\\?[\"'])?[ \t]*:[ \t]*-?"
                  r"|--- !u!\d{1,10} &-?|(?:\A|\n)timeCreated:[ \t]*)\Z")
-_UNITY_ID_CTX_S = re.compile(_UNITY_ID_CTX)
-_UNITY_ID_CTX_B = re.compile(_UNITY_ID_CTX.encode("ascii"))
-_UNITY_ID_WINDOW = 48
+# Only in a file that begins like a Unity one, the names are too common for any other (d7dd1738, 37516fcb, 2026-12-16): name hashes of
+# TextMesh Pro, particle seeds, scene object ids, SerializeReference ids, hashes of animated properties, the id table of a .meta file,
+# and the same fields as a prefab override (`propertyPath: …` + `value:` on the next line).
+_UNITY_FILE_CTX = (r"(?:\n[ \t]*(?:-[ \t]+)?(?:(?:[A-Za-z_]{1,24}H|h)ashCode|randomSeed|[Uu]niqueID|rid):[ \t]*-?|\n[ \t]*(?:-[ \t]+)?first:\r?\n[ \t]+\d{1,4}:[ \t]*-?"
+                   r"|\n[ \t]*-[ \t]+path:[ \t]*|\n[ \t]*-[ \t]+path:[ \t]*\d{1,10}\r?\n[ \t]+attribute:[ \t]*"
+                   r"|\n[ \t]*propertyPath:[ \t]*[\w.\[\]]{0,100}(?:[hH]ashCode|randomSeed|m_SortingLayerID|[Uu]niqueID)\r?\n[ \t]*value:[ \t]*-?)\Z")
+_UNITY_FILE_HEAD = r"(?:%YAML 1\.1\r?\n%TAG !u! |fileFormatVersion: \d+\r?\n)"
+_UNITY_NAME_TABLE = r"\n {6,}[^\r\n:]{1,160}:[ \t]*-?\Z"          # `nameFileIdTable:` of a sprite sheet: sprite name → its id
+
+
+def _str_and_bytes(rx: str, head: str = "", bom: str = "") -> "tuple[re.Pattern, re.Pattern]":
+    return re.compile(head + bom + rx), re.compile((head + (r"(?:\xef\xbb\xbf)?" if bom else "") + rx).encode("ascii"))
+
+
+_UNITY_ID_RX = _str_and_bytes(_UNITY_ID_CTX)
+_UNITY_FILE_RX = _str_and_bytes(_UNITY_FILE_CTX)
+_UNITY_HEAD_RX = _str_and_bytes(_UNITY_FILE_HEAD, r"\A", "﻿?")
+_UNITY_TABLE_RX = _str_and_bytes(_UNITY_NAME_TABLE)
+_UNITY_OUT_RX = _str_and_bytes(r"\n(?! {6})")           # a line that leaves the table
+_UNITY_ID_WINDOW = 192
 
 
 def in_unity_id_context(text, start: int) -> bool:
@@ -330,8 +348,17 @@ def in_unity_id_context(text, start: int) -> bool:
     if not text[start:start + 1].isdigit():
         return False
     pre = text[max(0, start - _UNITY_ID_WINDOW):start]
-    rx = _UNITY_ID_CTX_B if isinstance(pre, (bytes, bytearray)) else _UNITY_ID_CTX_S
-    return rx.search(pre) is not None
+    k = isinstance(pre, (bytes, bytearray))
+    if _UNITY_ID_RX[k].search(pre):
+        return True
+    if not _UNITY_HEAD_RX[k].match(text):           # (a later chunk of a huge scene has no head: masked, the safe side)
+        return False
+    if _UNITY_FILE_RX[k].search(pre):
+        return True
+    if not _UNITY_TABLE_RX[k].search(pre):
+        return False
+    p = text.rfind(b"\n    nameFileIdTable:" if k else "\n    nameFileIdTable:", max(0, start - 200_000), start)
+    return p >= 0 and not _UNITY_OUT_RX[k].search(text, p + 1, start)
 
 
 # ──────────────────────────────────────────────────────────────────────────────
