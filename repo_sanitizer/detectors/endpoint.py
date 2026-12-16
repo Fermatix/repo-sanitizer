@@ -246,6 +246,12 @@ UNIVERSAL_URL_HOSTS = frozenset({
     # OSS funding platforms / maintainer pages in every lockfile's `funding` fields (a3ba8b0e: ~14 masked per package-lock.json)
     "opencollective.com", "tidelift.com", "patreon.com", "paypal.me", "paypal.com", "ko-fi.com", "liberapay.com",
     "buymeacoffee.com", "feross.org", "sindresorhus.com",
+    # public blockchain nodes, explorers, toolchains and price feeds (a8cd69b5: the devnet RPC of Anchor.toml was masked). Node
+    # providers that put a customer into the host (QuickNode, Alchemy) are not here.
+    "solana.com", "solscan.io", "anchor-lang.com", "apr.dev", "raydium.io", "ethereum.org", "soliditylang.org", "openzeppelin.com",
+    "hardhat.org", "trufflesuite.com", "etherscan.io", "bscscan.com", "polygonscan.com", "arbiscan.io", "basescan.org", "snowtrace.io",
+    "ftmscan.com", "tronscan.org", "trongrid.io", "binance.org", "binance.com", "coingecko.com", "coinmarketcap.com", "metamask.io",
+    "uniswap.org",
 })
 
 # EXACT hosts (no subdomain match): their PARENT domain is multi-tenant, so only this one host is kept —

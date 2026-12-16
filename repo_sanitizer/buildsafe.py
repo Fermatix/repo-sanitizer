@@ -91,6 +91,10 @@ _KNOWN_TLDS = frozenset(
     "space website club xyz moscow tatar москва онлайн сайт рф дети рус ru su by kz ua uz kg am ge az md lv lt ee fi se no dk de at "
     "ch fr es pt it nl be pl cz sk hu ro bg gr tr il ae in cn jp kr hk sg id th vn au nz us ca mx br ar cl eu uk ie to "
     "internal corp local lan intra intranet".split())
+# no TLD is called like that: `http://{$domain}{$path}wp-activate.php`, `https://${BASE}remoteEntry.js` end with a file
+_FILE_SUFFIXES = frozenset(
+    "php phtml js mjs cjs jsx ts tsx html htm xhtml json xml css scss less aspx asp ashx jsp txt csv png jpg jpeg gif svg webp ico pdf "
+    "yml yaml ini conf log wasm woff woff2 ttf rss map webmanifest xlsx docx".split())
 _K8S_LABELS = frozenset({"svc", "pod", "default"})      # `pg.prod.svc.$DOMAIN` is a service address, not a domain
 # the customer part of these hosts IS the interpolation (`${BUCKET}.s3.amazonaws.com`): what is left names a public cloud
 _TEMPLATED_PROVIDERS = (
@@ -125,7 +129,7 @@ def _literal_domain(text: str, known_tld: bool) -> "tuple[int, int] | None":
     while i < len(text) and text[i] in "-_.":
         i += 1
     labels = text[i:].lower().split(".")
-    if len(labels) < 2 or not all(labels) or len(labels[-1]) < 2 or not labels[-1].isalpha():
+    if len(labels) < 2 or not all(labels) or len(labels[-1]) < 2 or not labels[-1].isalpha() or labels[-1] in _FILE_SUFFIXES:
         return None
     if known_tld and labels[-1] not in _KNOWN_TLDS and (len(labels) < 3 or labels[-1] in _K8S_LABELS):
         return None         # three labels are a domain whatever the TLD (`db.client.solutions.$X`), two may be `postgres.staging`

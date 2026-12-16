@@ -59,6 +59,7 @@ from repo_sanitizer.detectors.endpoint import (
     _is_kept_url_host,
     _is_public_ip,
 )
+from repo_sanitizer.detectors.legal_id import is_valid_ru_legal_id
 _SVG_DATA_ATTR_B = re.compile(rb"""[\s<](?:d|points|values|keyTimes|keySplines|viewBox)\s*=\s*$""")   # = buildsafe._SVG_DATA_ATTR
 
 logger = logging.getLogger(__name__)
@@ -481,6 +482,51 @@ _DIGIT_RUN = re.compile(rb"(?<!\d)\d+(?!\d)")                       # a maximal 
 _WORD_RUN = re.compile(rb"(?<![A-Za-z0-9_])[A-Za-z0-9_]+(?![A-Za-z0-9_])")  # a maximal identifier run
 
 
+# One Unix timestamp in eleven passes the ИНН checksum. Between quotes or in a text the marker does no harm; `new BN(REDACTED_…)` or
+# `"createdAt": REDACTED_…` does not parse (a8cd69b5), and an ИНН of regions 10–19 looks just the same, so the number cannot stay.
+_TIMESTAMP_RE = re.compile(rb"1\d{9}")
+_NUMBER_BEFORE_RE = re.compile(
+    rb"""(?:[(\[{?]|=>|(?<![=!<>])[=!<>]?={1,3}|[ \t][<>+*/%-](?=[ \t])|[\w)\]][*%]|["'\w\])]:|&&|\|\||\b(?:return|case|AND|OR|LIMIT)(?=[ \t])"""
+    rb"""|\#define[ \t]+\w+(?=[ \t])|[(\[{].*,)[ \t]*-?\Z""", re.DOTALL)
+_NUMBER_AFTER_RE = re.compile(
+    rb"(?:n|[uU]?[lL]{1,2}|[uU][lL]{0,2}|_?[ui](?:32|64|128))?(?![A-Za-z0-9_.])"
+    rb"[ \t]*(?:[)\],;}?:]|[<>=!+*%&|-]|/[/*\d]|/[ \t]|\#|\Z|(?i:as|if|else|and|or|where|limit|order|then|end)\b)")
+# Cyrillic in both cases and encodings by hand: a byte pattern folds ASCII only. `inn` is a word of its own (`pinnedAt`, `winner`, `innerHTML`)
+_LEGAL_LABEL_RE = re.compile(
+    b"|".join(re.escape(w.encode(enc)) for enc in ("utf-8", "cp1251") for x in ("инн", "огрн", "кпп") for w in (x, x.upper(), x.capitalize()))
+    + rb"|(?<![A-Za-z])(?i:inn|ogrn(?:ip)?|kpp|tin|tax(?:[ _-]?(?:id|number|payer\w*))?)(?![a-z])|[a-z](?:Inn|INN|Ogrn|OGRN|Kpp|KPP)(?![a-z])")
+_STRING_OR_QUOTE_RE = re.compile(rb""""(?:[^"\\]|\\.)*+"|'(?:[^'\\]|\\.)*+'|`(?:[^`\\]|\\.)*+`|(["'`])""", re.DOTALL)
+_NUMBER_WINDOW = 400
+
+
+def _number_in_code(data: bytes, start: int, end: int) -> bool:
+    """Is the number at ``data[start:end]`` an unquoted number of a program or a JSON / YAML document? Judged by its own line; when
+    in doubt no — a CSV row, a sentence, a markup text and a line that names a tax id keep the marker."""
+    low = max(0, start - _NUMBER_WINDOW)
+    a = data.rfind(b"\n", low, start) + 1
+    whole_line = a > 0 or low == 0
+    if not whole_line:
+        a = low                             # a minified file: the line began long ago, and whether inside a string is unknown
+    b = data.find(b"\n", end, end + 40)
+    before, after = data[a:start], data[end:b if b >= 0 else end + 40].rstrip(b"\r")
+    if not _NUMBER_AFTER_RE.match(after):
+        return False
+    if not before.strip():                  # alone on its line: an element of an array, or one of a list of tax ids
+        return whole_line and data[max(0, a - 200):a].rstrip()[-1:] in (b",", b"[", b"(")
+    return _NUMBER_BEFORE_RE.search(before) is not None and not _LEGAL_LABEL_RE.search(before) \
+        and not (whole_line and any(m.group(1) for m in _STRING_OR_QUOTE_RE.finditer(before)))
+
+
+def _dummy_timestamp(salt: bytes, value: bytes) -> bytes:
+    """Another moment of 2017–2027: fits an int32, fails the ИНН checksum."""
+    n = int(hash12(salt, b"timestamp:" + value), 16)
+    while True:
+        out = b"%d" % (1_500_000_000 + n % 300_000_000)
+        if out != value and not is_valid_ru_legal_id(out.decode()):
+            return out
+        n += 1
+
+
 class LiteralScrubber:
     """Batched application of the literal masks of ``_literal_repl`` — same result, one pass per class.
 
@@ -493,7 +539,8 @@ class LiteralScrubber:
     the old longest-first semantics for the overlaps that can occur (a raw value containing a digit run, an
     identifier value containing digits)."""
 
-    def __init__(self, salt: bytes, values, prefix: str, on_hit=None) -> None:
+    def __init__(self, salt: bytes, values, prefix: str, on_hit=None, credential_masks=()) -> None:
+        self.salt, self.credential_masks = salt, credential_masks        # a credential always becomes a marker
         self.on_hit = on_hit                      # called with the mask of every literal that was replaced (rotation journal)
         self.digits: dict[bytes, bytes] = {}
         self.idents: dict[bytes, bytes] = {}
@@ -540,6 +587,8 @@ class LiteralScrubber:
                     return m.group(0)
                 if on_hit is not None:
                     on_hit(mask)
+                if _TIMESTAMP_RE.fullmatch(m.group(0)) and mask not in self.credential_masks and _number_in_code(m.string, *m.span()):
+                    return _dummy_timestamp(self.salt, m.group(0))
                 return mask
             data = _DIGIT_RUN.sub(_digit, data)
         return data
@@ -664,7 +713,7 @@ class Scrubber:
 
         # Secret literals → REDACTED_<hash>, exact byte replace (utf-8 + cp1251).
         self._secret_scrub = LiteralScrubber(salt, secret_literals, "REDACTED_",
-                                             on_hit=self._note_mask if self._cred_masks else None)
+                                             on_hit=self._note_mask if self._cred_masks else None, credential_masks=self._cred_masks)
         self._secret_repl = []   # legacy per-literal list, superseded by _secret_scrub (kept for callers that read it)
         # NER person names → ANON_PER_<hash> (matches replacements.mask_person).
         # Closes the leak where filter-repo resets the working tree from
