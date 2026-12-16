@@ -1130,8 +1130,8 @@ class Scrubber:
             # A 4-part dotted version (AssemblyVersion="4.0.0.0", mscorlib
             # Version=4.0.0.0) is a valid public IPv4 — don't mask it as an IP.
             if version_aware:
-                pre = m.string[max(0, m.start() - 28):m.start()].decode("ascii", "ignore")
-                if in_version_context(pre, len(pre)):
+                pre = m.string[max(0, m.start() - 400):m.start()].decode("ascii", "replace")
+                if in_version_context(pre + value + m.string[m.end():m.end() + 8].decode("ascii", "replace"), len(pre), window=28):
                     return raw
                 # inline-SVG path / points data (`<path d="… 3.2.1.4 …">` in HTML/JSX, 2348a140): coordinates, not an address
                 lo = max(0, m.start() - 200_000)

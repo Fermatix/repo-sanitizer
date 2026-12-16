@@ -337,9 +337,12 @@ _UNITY_ID_CTX = (r"(?:(?<![A-Za-z0-9_])(?:fileID|mainObjectFileID|internalID|m_F
 # Only in a file that begins like a Unity one, the names are too common for any other (d7dd1738, 37516fcb, 2026-12-16): name hashes of
 # TextMesh Pro, particle seeds, scene object ids, SerializeReference ids, hashes of animated properties, the id table of a .meta file,
 # and the same fields as a prefab override (`propertyPath: …` + `value:` on the next line).
-_UNITY_FILE_CTX = (r"(?:\n[ \t]*(?:-[ \t]+)?(?:(?:[A-Za-z_]{1,24}H|h)ashCode|randomSeed|[Uu]niqueID|rid):[ \t]*-?|\n[ \t]*(?:-[ \t]+)?first:\r?\n[ \t]+\d{1,4}:[ \t]*-?"
+# packed colours and every other number under a field of Unity itself (`m_fileSize`, 601b359f), unless the field holds a text
+_UNITY_OWN_FIELD = (r"m_(?![A-Za-z0-9_]*(?i:text|name|string|value|title|label|phone|inn|account|card|number|contact|tooltip|description|content"
+                    r"|token|key|secret|pass|pwd|auth|pin|pan|tel|mobile|whatsapp|viber|support|ogrn|kpp|snils|bik|iban|requisit|mail|login|user|owner))[A-Za-z0-9_]{1,60}")
+_UNITY_FILE_CTX = (r"(?:\n[ \t]*(?:-[ \t]+)?(?:(?:[A-Za-z_]{1,24}H|h)ashCode|randomSeed|[Uu]niqueID|rid|rgba|" + _UNITY_OWN_FIELD + r"):[ \t]*-?|\n[ \t]*(?:-[ \t]+)?first:\r?\n[ \t]+\d{1,4}:[ \t]*-?"
                    r"|\n[ \t]*-[ \t]+(?:serializedVersion:[ \t]*\d{1,2}\r?\n[ \t]+)?path:[ \t]*(?:\d{1,10}\r?\n[ \t]+attribute:[ \t]*)?"
-                   r"|\n[ \t]*propertyPath:[ \t]*[\w.\[\]]{0,100}(?:[hH]ashCode|randomSeed|m_SortingLayerID|[Uu]niqueID)\r?\n[ \t]*value:[ \t]*-?)\Z")
+                   r"|\n[ \t]*propertyPath:[ \t]*[\w.\[\]]{0,100}(?:[hH]ashCode|randomSeed|m_SortingLayerID|[Uu]niqueID|\.rgba)\r?\n[ \t]*value:[ \t]*-?)\Z")
 _UNITY_FILE_HEAD = r"(?:%YAML 1\.1\r?\n%TAG !u! |fileFormatVersion: \d+\r?\n)"
 _UNITY_NAME_TABLE = r"\n {6,}[^\r\n:]{1,160}:[ \t]*-?\Z"          # `nameFileIdTable:` of a sprite sheet: sprite name → its id
 
@@ -468,7 +471,7 @@ _VERSION_CTX_RE = re.compile(
 # field-closing delimiter). The rulepack `ipv4` pattern carries the same guards; this pass has its own regex.
 # NOT `@`: `pkg@1.2.3.4` is rare, while `ubuntu@52.14.226.9:/var/www` (scp / ssh / rsync destinations) is a deployment
 # fingerprint — treating `@` as a pin hid three public IPs in a Jenkinsfile (499deb7d)
-_PIN_RE = re.compile(r"(?:[=~<>!]=|\(\s*(?:[=~<>!]+)?)\s*\Z")
+_PIN_RE = re.compile(r"(?:[=~<>!]=|~>|\(\s*(?:[=~<>!]+)?)\s*\Z")
 # A User-Agent PRODUCT TOKEN glued to the quad — Gecko `rv:1.9.2.3`, `Firefox/3.6.3.1`, `Trident/4.0.0.1` (a vendored
 # phpQuery UA string became `rv:203.0.113.17`, f16608f2). Immediately adjacent only: `rsync dist/ 52.14.226.9:` keeps the
 # space between the path and the deployment IP, so it is still an IP.
@@ -476,13 +479,104 @@ _UA_PRODUCT_RE = re.compile(r"(?:\brv:|\b[A-Za-z][A-Za-z0-9_.+-]{0,40}/)\Z")
 _FIELD_CLOSE_RE = re.compile(r"[)\]};>,\n]")
 
 
+_HOST_TAILS = frozenset("com org net io ru dev local internal lan app cloud tech site online info biz su ua by kz vn cn de fr uk eu us me co ai".split())
+# a word that says the quad after it is a machine: `com.acme.app:host:52…`, `proxy-52…`
+_MACHINES = frozenset("host hosts hostname server servers db database master slave replica primary secondary proxy node nodes ip ips addr address url uri endpoint "
+                      "defaultzone gateway dns cdn web api backend frontend upstream peer listen bind redis mysql postgres remote target".split())
+# the same for the artifact of a Maven coordinate; modules are called `server`, `api`, `redis`, `web` there
+_NOT_ARTIFACTS = frozenset("host hosts hostname ip ips addr address url uri endpoint proxy dns defaultzone listen bind master slave replica db node".split())
+_MAVEN_RE = re.compile(r"""(?:^|[\s"'(=,\[])([A-Za-z][\w.-]*):([A-Za-z][\w.-]*):\Z""")
+_IMAGE = r"(?P<image>\w[\w.-]*(?::\d+)?(?:/[\w.-]+)*):\Z"
+_IMAGE_RES = (re.compile(r"""(?:^|[\s{,"'])image["']?\s*[:=]\s*["']?""" + _IMAGE), re.compile(r"^\s*FROM\s+(?:--\S+\s+){0,3}" + _IMAGE))
+_CONTAINER_RE = re.compile(r"\b(?:docker|podman|nerdctl)\s+(?:image\s+|container\s+|buildx\s+)?(pull|push|run|create|tag|build)\s+([^\n;&|]*)\Z")
+_VALUE_OPTIONS = frozenset("--add-host --link -e --env -v --volume -p --publish --network --net --dns -h --hostname --name --target --ip --mount --label -l -w --workdir "
+                           "--entrypoint --device --volumes-from --env-file -u --user --tmpfs --dns-search --log-opt --host --expose --cidfile --network-alias --health-cmd --pull --platform --restart".split())
+_BARE_FLAGS = re.compile(r"-[ditP]+\Z|-q\Z|--(?:rm|init|privileged|detach|interactive|tty|publish-all|read-only|quiet|all-tags|no-healthcheck)\Z")
+_COMPOSER_RE = re.compile(r"""(?i)"[a-z0-9_-]+/([a-z0-9_.-]+)"\s*:\s*"((?:(?:[\^~]|[<>]=?|!=|v)\s*)?)\Z""")
+_COMPOSER_REQUIRE_RE = re.compile(r"""(?i)"require(?:-dev)?"\s*:\s*\{[^{}]*\Z""")
+_HOST_WORDS = frozenset("host hosts hostname ip ips addr address url uri proxy endpoint dns".split())
+_COMPOSER_NEAR_RE = re.compile(r"""(?i)"require(?:-dev)?"\s*:\s*\{|"(?:php|ext-[a-z]+|composer-plugin-api)"\s*:|"[a-z0-9_-]+/[a-z0-9_.-]+"\s*:\s*"(?:dev-|[\^~]|[<>]=?|v?\d+\.(?:\d+|\*)(?:\.(?:\d+|\*))?")""")
+# `tag:` of helm and kustomize, `IMAGE_TAG=`, `imageTag:`, `:tag =>`; not `etag`, `vlan-tag`, `route_tag`
+_TAG_RE = re.compile(r"""(?:(?:^|[\s{,])["']?tag["']?\s*:|(?:^|[\s{(,;"'])(?:[A-Za-z0-9_.-]*[_.-])?(?i:image|docker|container|release|build|app|new|base|chart)(?:_|\.|-)?(?i:tag)["']?\s*(?::|=>|=)|:tag\s*=>|(?:^|[\s{(,;"'])(?:(?!(?:[A-Z0-9]+_)*(?:ROUTE|VLAN|CONSUL|LOG|SYSLOG|HOST|IP|ADDR|URL|PROXY|SERVER|DNS|NODE|GEO|ASSET)_)[A-Z0-9_]+_)?TAG["']?\s*(?::|=)|^[ \t]*tag[ \t]*=)\s*["']?v?\Z""")
+_VER_RE = re.compile(r"""(?:^|[\s{(,;"'])([A-Za-z0-9.-]+(?:[_.-][A-Za-z0-9]+)*)[_.-](?i:ver)["']?\s*[:=]\s*["']?v?\Z""")
+_DEPENDENCY_RES = tuple(re.compile(p) for p in (
+    r"""<(?:(?![\w.:-]*(?:host|ip|addr|url|server)[._:-])[\w.:-]*[._:-])?(?:[vV]ersion|VERSION)\s*>\s*\Z|<(?!Sub|ip|host|addr|server|url)[\w.:-]*[a-z]Version\s*>\s*\Z""",      # pom.xml, .csproj
+    r"""(?i)<\w+\s[^<>\n]{0,200}\b(?:name|key|id)\s*=\s*["'][\w.:-]*version["'][^<>\n]{0,200}>\s*\Z""",         # <string name="app_version">
+    r"""(?i)\bVALUE\s+"(?:File|Product)Version"\s*,\s*"\Z""",                                                   # Windows resources
+    r"""(?i)(?:^|[\s.])(?:gem|pod|add_(?:runtime_|development_)?dependency)[\s(]{1,9}["'][^"'\n]+["'](?:\s*,\s*["'][^"'\n]*["']){0,4}\s*,\s*["'](?:[~<>=!^]{1,2}\s*)?\Z""",
+    r"""(?i)\b(?:gem|choco|cargo)\s+install\s[^\n;&|]*\s(?:-v|--version)[ =]\s*["']?\Z""",
+    r"""["']\s*%{1,3}\s*["'][\w.-]+["']\s*%\s*["']\Z""",                                                      # sbt: "org" %% "name" % "…"
+    r"""^\s*\w+\.dependency\s+["'][^"'\n]+["']\s*,\s*["'](?:[~<>=]{1,2}\s*)?\Z""",                              # podspec
+))
+_PACKAGE_RE = re.compile(r"""\b(?:apt|apt-get|aptitude|apk|yum|dnf|microdnf|zypper)\s[^\n;&|]*\b(?:install|add)\s(?:[^\n;&|]*\s)?["']?([a-z0-9][a-z0-9.+-]*)[=-]\Z""")
+
+
+def _is_image(line: str) -> bool:
+    for r in _IMAGE_RES:
+        m = r.search(line)
+        if m:
+            return m.group("image").lower() not in _MACHINES
+    m = _CONTAINER_RE.search(line)
+    if not m or not re.fullmatch(r"[\w.-]+(?::\d+)?(?:/[\w.-]+)+:", (m.group(2).split() or [""])[-1]) or m.group(2)[-1:].isspace():
+        return False
+    before = m.group(2).split()[:-1]
+    if m.group(1) == "build":
+        return before[-1:] in (["-t"], ["--tag"])
+    if m.group(1) == "tag":
+        return len(before) <= 1
+    if before[-1:] and before[-1] in _VALUE_OPTIONS:
+        return False
+    # the first word that is neither an option nor the value of one is the image; everything after it belongs to the command inside
+    return all(w.startswith("-") or (k > 0 and before[k - 1].startswith("-") and "=" not in before[k - 1] and not _BARE_FLAGS.match(before[k - 1]))
+               for k, w in enumerate(before))
+
+
+def _is_dependency(pre: str) -> bool:
+    """Does the line before a dotted quad name a library, a package or an image whose version the quad is? `'com.acme:core:7.1.2.3'` in
+    build.gradle became 203.0.113.x and gradle could not resolve it (fd21a63e)."""
+    bare = pre.rstrip(" \t\r\n")
+    if bare[-1:] not in (tuple("<>=~^!:v") if bare != pre else tuple(":\"'<>=~^!v-")):           # a log line, a list of hosts
+        return False
+    cut = pre.rfind("\n")
+    while cut > 0 and pre[:cut].rstrip(" \t\r").endswith("\\"):           # a shell line goes on: `apt-get install \`
+        cut = pre.rfind("\n", 0, cut)
+    line = re.sub(r"\\[ \t\r]*\n", " ", pre[cut + 1:])
+    m = _MAVEN_RE.search(line)
+    if m and m.group(2).lower() not in _NOT_ARTIFACTS:
+        group = m.group(1).lower().split(".")
+        if m.group(1) == m.group(2) or (len(group) > 1 and (group[0] in _HOST_TAILS or group[-1] not in _HOST_TAILS)):
+            return True
+    m = _PACKAGE_RE.search(line)
+    if m:
+        return not {"host", "ip", "addr", "address", "url", "proxy", "endpoint", "server" if m.group(1) == "server" else ""}.intersection(re.split(r"[.+-]", m.group(1)))
+    m = _COMPOSER_RE.search(line)
+    if m:
+        if re.match(r"[\^~]", m.group(2)) or _COMPOSER_REQUIRE_RE.search(pre):                # `"react/dns": "^1.2.3.4"`
+            return True
+        return m.group(1).lower() not in _MACHINES and bool(m.group(2) or _COMPOSER_NEAR_RE.search(pre))
+    m = _VER_RE.search(line)
+    if m:
+        return m.group(1).lower() not in ("server", "gateway") and not _HOST_WORDS.intersection(re.split(r"[_.-]", m.group(1).lower()))         # `mysql_ver`, `node_ver` are versions
+    return bool(_TAG_RE.search(line)) or _is_image(line) or any(r.search(line) for r in _DEPENDENCY_RES)
+
+
+# `52.1.2.3:5000/acme/web` is a registry whatever stands before it; a port or a path alone only outside the old keyword rules
+# (`…/version/1.2.3.4/file.zip` is a download)
+_REGISTRY_RE = re.compile(r"[\d.]{7,15}:\d{2,5}/\w")
+_SERVER_TAIL_RE = re.compile(r"[\d.]{7,15}(?::\d{2}|/)")
+
+
 def in_version_context(text: str, start: int, window: int = 48) -> bool:
     """True if the dotted quad at ``start`` sits in a version FIELD (so it is a
     version literal, not a deployment IP). Looks back ``window`` chars but only
     within the current field — the lookback is cut at the last field-closing
     delimiter, so a version keyword from a PREVIOUS field can't protect a later IP."""
+    if _REGISTRY_RE.match(text, start):
+        return False
     pre = text[max(0, start - window):start]
     if _PIN_RE.search(pre) or _UA_PRODUCT_RE.search(pre):
+        return True
+    if not _SERVER_TAIL_RE.match(text, start) and _is_dependency(text[max(0, start - 400):start]):
         return True
     cut = max((m.end() for m in _FIELD_CLOSE_RE.finditer(pre)), default=0)
     return bool(_VERSION_CTX_RE.search(pre[cut:]))
