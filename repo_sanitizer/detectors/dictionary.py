@@ -9,6 +9,8 @@ from repo_sanitizer.detectors.base import (
     ScanTarget,
     Severity,
     line_at,
+    lower_aligned,
+    word_bounded,
 )
 
 
@@ -18,6 +20,7 @@ class DictionaryDetector(Detector):
     ``keep`` is a set of lowercased terms to never flag — used to exempt
     universal public platforms / OSS frameworks / the app's own framework
     (Bitrix, 1C, Yandex, Telegram, …) that would otherwise be over-matched.
+    A term written ``=abcd`` counts as a whole word only (a 4-letter ticker is not in `reward`, a9a2b0f1).
     """
 
     def __init__(
@@ -33,10 +36,12 @@ class DictionaryDetector(Detector):
             for term in terms:
                 if not term:
                     continue
+                whole = term.startswith("=")
+                term = term.removeprefix("=")
                 key = term.lower()
-                if key in self.keep:
+                if not key or key in self.keep or (whole and key in self._terms):     # a plain entry of the same term is wider
                     continue
-                self.automaton.add_word(key, (idx, term, dict_name))
+                self.automaton.add_word(key, (whole, term, dict_name))
                 self._terms[key] = dict_name
                 idx += 1
         if idx > 0:
@@ -47,10 +52,12 @@ class DictionaryDetector(Detector):
         if not self._has_terms:
             return []
         findings = []
-        content_lower = target.content.lower()
-        for end_idx, (_, term, dict_name) in self.automaton.iter(content_lower):
+        content_lower = lower_aligned(target.content)
+        for end_idx, (whole, term, dict_name) in self.automaton.iter(content_lower):
             start = end_idx - len(term) + 1
             end = end_idx + 1
+            if whole and not word_bounded(target.content, start, end):
+                continue
             if not self._in_zones(target, start, end):
                 continue
             original = target.content[start:end]

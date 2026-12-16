@@ -80,8 +80,8 @@ def is_template(value: str) -> bool:
 # host — the chart no longer rendered (1e0843dd, 6d767fdb). Shell forms `$HOST` / `$(DB_HOST)` had the same fate. Every
 # interpolation of a HOST, the last alternative being an opener that the match cut off:
 _HOST_INTERPOLATION_RE = re.compile(
-    r"\$?\{\{.*?\}\}|\$\{[^}]*\}|\$\([^)]*\)|\{\{.*?\}\}|\#\{[^}]*\}|\{[^{}]*\}|<[^>]*>|\$[A-Za-z_]\w*|%\([^)]*\)[sd]|%[-+0-9.]*[sdvq@]"
-    r"|\([^)]*\)|[${(<].*\Z", re.DOTALL)
+    r"\$?\{\{.*?\}\}|\$\{[^}]*\}|\$\([^)]*\)|\{\{.*?\}\}|\#\{[^}]*\}|\{[^{}]*\}|<[^>]*>|\$[A-Za-z_]\w*(?:(?:->|::)\$?\w+|\[[^\]\n]{0,80}\]|\{[^{}\n]{0,80}\})*|__[A-Z][A-Z0-9_]*__|![A-Z_]{3,80}!"
+    r"|%\([^)]*\)[sd]|%[A-Za-z_][\w.():\-]{2,}%|%(?:\[\d+\])?[-+0-9.]*[sdvq@]|\\?\([^)]*\)|(?:[${(<]|%\[).*\Z", re.DOTALL)
 _HOST_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_."
                         "абвгдеёжзийклмнопрстуфхцчшщъыьэюяАБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯ")
 # a domain in FRONT of an interpolation or inside its default (`db.client.ru.$X`, `${H:-db.client.ru}`) needs a real TLD:
@@ -186,7 +186,8 @@ _HOST_DEFAULT_RE = re.compile(r"(\$\{[\w.]+:[-=?]?)([^\s:/{}]+)(?=[:}])")
 # or `#` (the second userinfo form), a port followed by a query may not be read as one (`shop.ru:80?mail=a@b`).
 # Possessive runs (`*+`): `${a}` can be read as one interpolation or letter by letter, and without them a URL of 25 interpolations
 # and no `@` took 2^25 steps.
-_ENDPOINT_PIECE = r"\$?\{\{[^{}\n]{0,200}\}\}|[$#]\{[^{}\n]{0,200}\}"
+# `%@` (ObjC) ends with the very `@` that closes a userinfo: it counts only before a separator, `pa%@host` is a password and a host.
+_ENDPOINT_PIECE = r"\$?\{\{[^{}\n]{0,200}\}\}|[$#]\{[^{}\n]{0,200}\}|%@(?=[:@/%]|\Z)"
 _ENDPOINT_RE = re.compile(
     r"(?:[A-Za-z][\w+.\-]*:)?[A-Za-z][\w+.\-]*://"
     rf"(?:(?P<userinfo>(?:(?:{_ENDPOINT_PIECE}|[^/\s?#@])*+@)*(?:{_ENDPOINT_PIECE}|[^/\s?#@])*+|[^/@\s?#:]*:(?!\d+[?#,])[^/@\s]*)@)?"
@@ -227,16 +228,16 @@ def parse_endpoint(value: str) -> "Endpoint | None":
     base = m.start("auth")
     http = value[:4].lower() == "http"
     hosts, interpolated = _authority_hosts(m.group("auth"), members=not http)
-    secrets = [(u0 + a, u0 + b) for a, b in userinfo_secrets(m.group("userinfo"))] if u0 >= 0 else []
+    secrets = [(u0 + a, u0 + b) for a, b in userinfo_secrets(m.group("userinfo"), interpolated and not hosts)] if u0 >= 0 else []
     rest, at = "", 0
     for a, b in secrets:
         rest, at = rest + value[at:a] + "x", b
     if u0 >= 0 and _HOST_INTERPOLATION_RE.search((rest + value[at:max(at, u1)])[u0:]):       # `https://$USER:$PASS@host`, `{}:{}@`
         interpolated = True
     login = None
-    user = (m.group("userinfo") or "").partition(":")[0]
+    user = split_userinfo(m.group("userinfo") or "")[0]
     if user and re.fullmatch(r"[\w.+\-]+", user) and user.lower() not in _SERVICE_LOGINS \
-            and not _MASKED_LOGIN_RE.match(user) and not any(a == u0 for a, _b in secrets):
+            and not _MASKED_LOGIN_RE.match(user) and not _VARIABLES_RE.match(user[:_MAX_PLACEHOLDER]) and not any(a == u0 for a, _b in secrets):
         login = (u0, u0 + len(user))
     return Endpoint(u0 if u0 >= 0 else base, base, [(base + a, base + b) for a, b in hosts], secrets,
                     interpolated or not m.group("auth") or is_template(rest + value[at:]), login,
@@ -245,16 +246,34 @@ def parse_endpoint(value: str) -> "Endpoint | None":
                     bool(login) and (http or "." in user))
 
 
-# a userinfo password that is nothing but placeholders: `%s`, `${PASS}`, `{{` (cut at a space), `<password>`, `{pass}`, `$DB_PASS`.
-# A bare `$name` counts only when it reads like a variable — `$tr0ngPass9` in a JSON / .env file is the password itself.
+# A userinfo password that is nothing but a placeholder: `%s`, `${PASS}`, `{{` (cut at a space), `<password>`, `$DB_PASS`, and what a
+# language puts into a string: `{self.db_password}`, `{config['pw']}` (Python, C#), `$this->pass`, `$cfg['pw']` (PHP), `\\(pass)`
+# (Swift), `%db_password%` (Symfony, Windows), `%[2]s` (Go). 2026-12-16: only `{name}` was known, and `{self.db_password}` in an
+# f-string was masked as a password.
+# Next to a literal login or host it has to LOOK like one: `$tr0ngPass9`, `$monkey`, `%Winter2024%`, `{Xk9!vQ2#m}` are passwords.
 _PASSWORD_PLACEHOLDER_RE = re.compile(
-    r"(?:%[#0\-\ +']?[0-9.*]*[sdvqrf@]|%\([^)]*\)[sdr]|\$\{[^}]*\}?|\$?\{\{.*|\{\w*\}|\$\([^)]*\)?|\#\{.*|<[A-Za-z_\- ]*>?|\*+"
-    r"|\$[A-Z_][A-Z0-9_]*|\$(?:[a-z]+_)*(?:db|user|my|mysql|pg|postgres|redis|mongo)?(?:[pP]ass(?:word|wd)?|pwd|[sS]ecret|[tT]oken)"
+    r"(?:%[#0\-\ +']?[0-9.*]*[sdvqrf@]|%\[\d+\][sdvq]|%\([^)]*\)[sdr]|%(?:[A-Za-z_.]{3,80}|env\([\w:.]{1,80}\))%"
+    r"|\$\{[^}]*\}?|\$?\{\{.*|\$\([^)]*\)?|\#\{.*|<[A-Za-z_\- .]*>?|\*+|__[A-Z][A-Z0-9_]*__|![A-Z_]{3,80}!"
+    r"|\{\w*\}|\{\$?[A-Za-z_][\w.$>:\-]*(?:[\[(][^{}]*[\])])?(?:\.\w+(?:\(\))?)*(?:![rsa])?(?::[^{}]{0,20})?\}"
+    r"|\\\([A-Za-z_.]+(?:\([^()]*\))?\)"
+    r"|\$\d|\$[A-Z_][A-Z0-9_]*|\$env:\w+|\$[A-Za-z_]\w*(?:(?:->|::)\$?[A-Za-z_]+(?:\(\))?|\[(?:'[^']{0,80}'|\"[^\"]{0,80}\"|[a-z_]{2,40}|\d+)\]"
+    r"|\{[A-Z_][A-Z0-9_]*\})+"
+    r"|\$(?:[a-z]+_)*(?:db|user|my|mysql|pg|postgres|redis|mongo)?(?:[pP]ass(?:word|wd)?|[pP]wd?|[sS]ecret|[tT]oken)"
     r"|)\Z", re.DOTALL)
+# Between a login and a host that are variables themselves any variable is a placeholder: `$user:$pw@$host`, `$u:$p@$h`.
+_VARIABLES_RE = re.compile(
+    r"(?:\$\{[^{}]*\}|\$?\{\{[^{}]*\}\}|\#\{[^{}]*\}|\{[^{}]*\}|\$\([^()]*\)|<[^<>]*>|\$\$?[A-Za-z_]\w*(?:(?:->|::)\$?\w+(?:\(\))?|\[[^\[\]]{0,80}\]"
+    r"|\{[^{}]{0,80}\})*|\$env:\w+|\$\d|%[A-Za-z_][\w.():\-]{2,80}%|%\([^()]*\)[sdr]|%(?:\[\d+\])?[sdvq@]|\\\([^()]*(?:\([^()]*\))?\)"
+    r"|__[A-Z][A-Z0-9_]*__|![A-Z_]{3,80}!)++\Z")      # possessive: `$a{b}` is one variable or two, 2^n readings of a run of them
+_MAX_PLACEHOLDER = 400          # nobody writes a longer one, and the patterns above run over every blob
 
 
-def _is_literal_secret(value: str) -> bool:
-    return not (_PASSWORD_PLACEHOLDER_RE.match(value) or value.startswith("REDACTED_") or _MASKED_LOGIN_RE.match(value))
+def _is_literal_secret(value: str, among_variables: bool = False) -> bool:
+    if value == "REDACTED" or value.startswith("REDACTED_") or _MASKED_LOGIN_RE.match(value):
+        return False
+    if len(value) > _MAX_PLACEHOLDER:
+        return True
+    return not (_PASSWORD_PLACEHOLDER_RE.match(value) or (among_variables and _VARIABLES_RE.match(value)))
 
 
 def _looks_like_token(user: str) -> bool:
@@ -264,14 +283,24 @@ def _looks_like_token(user: str) -> bool:
     return any(c.isdigit() for c in user) or (len(user) >= 20 and user.isalpha())
 
 
-def userinfo_secrets(userinfo: str) -> "list[tuple[int, int]]":
+# a `:` inside an interpolation does not separate: `${DB_USER:-app}:${DB_PASS}`, `$env:DB_USER:$env:DB_PASS`, `{cfg['a:b']}:…`
+_USERINFO_LOGIN_RE = re.compile(rf"(?:{_ENDPOINT_PIECE}|\{{[^{{}}\n]*\}}|\$env:\w+|%env\([^)]*\)%|\$\w+\{{[^{{}}\n]{{0,80}}\}}|[^:])*+")
+
+
+def split_userinfo(userinfo: str) -> "tuple[str, str, str]":
+    """``str.partition(":")`` for `login:password`."""
+    i = _USERINFO_LOGIN_RE.match(userinfo).end()
+    return userinfo[:i], userinfo[i:i + 1], userinfo[i + 1:]
+
+
+def userinfo_secrets(userinfo: str, host_is_variable: bool = False) -> "list[tuple[int, int]]":
     """Offsets of the LITERAL credentials in ``user:password`` / ``token`` — placeholders (`%s`, `${PASS}`, `{{`) are not.
     ``postgres://app:s3cret@${HOST}/db`` is a template by its host, yet it carries a live password."""
-    user, sep, pwd = userinfo.partition(":")
+    user, sep, pwd = split_userinfo(userinfo)
     out = []
     if _looks_like_token(user) and _is_literal_secret(user):
         out.append((0, len(user)))
-    if sep and _is_literal_secret(pwd):
+    if sep and _is_literal_secret(pwd, host_is_variable and (not user or (len(user) <= _MAX_PLACEHOLDER and bool(_VARIABLES_RE.match(user))))):
         out.append((len(user) + 1, len(userinfo)))
     return out
 

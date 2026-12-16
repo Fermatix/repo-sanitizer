@@ -28,7 +28,7 @@ def build_brand_terms(rulepack: Rulepack) -> tuple[list[str], set[str]]:
     through variant expansion (separator / Cyrillic / mojibake forms), deduped,
     with any term that is itself on the keep-list dropped. Single source of
     truth shared by the literal DictionaryDetector and the structural
-    path/identifier brand passes.
+    path/identifier brand passes. A dictionary line ``=abcd`` (whole word only) keeps its ``=`` on every variant.
     """
     from repo_sanitizer.variants import expand_term
 
@@ -44,13 +44,14 @@ def build_brand_terms(rulepack: Rulepack) -> tuple[list[str], set[str]]:
     for name, terms in rulepack.dictionaries.items():
         if name in _NON_BRAND_DICTS:
             continue
-        for term in terms:
-            for variant in expand_term(term):
+        for term in sorted(terms, key=lambda t: t.startswith("=")):          # a plain entry of the same word is wider: first
+            mark = "=" if term.startswith("=") else ""
+            for variant in expand_term(term.removeprefix("=")):
                 key = variant.lower()
                 if not key or key in keep or key in seen:
                     continue
                 seen.add(key)
-                out.append(variant)
+                out.append(mark + variant)
     return out, keep
 
 

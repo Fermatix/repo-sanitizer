@@ -24,21 +24,25 @@ from repo_sanitizer.detectors.base import (
     Severity,
     Zone,
     line_at,
+    lower_aligned,
+    word_bounded,
 )
 
 
 class BrandMatcher:
-    """Case-insensitive substring matcher over (keep-filtered) brand terms."""
+    """Case-insensitive substring matcher over (keep-filtered) brand terms; ``=abcd`` = whole word only."""
 
     def __init__(self, terms: list[str], keep: set[str] | None = None) -> None:
         self.keep = keep or set()
         self.automaton = ahocorasick.Automaton()
         n = 0
+        plain = {t.lower() for t in terms if t and not t.startswith("=")}
         for term in terms:
-            key = (term or "").lower()
-            if not key or key in self.keep:
+            whole = (term or "").startswith("=")
+            key = (term or "").lower().removeprefix("=")
+            if not key or key in self.keep or (whole and key in plain):
                 continue
-            self.automaton.add_word(key, (len(key), term))
+            self.automaton.add_word(key, (len(key), whole))
             n += 1
         if n:
             self.automaton.make_automaton()
@@ -55,10 +59,12 @@ class BrandMatcher:
         # keep terms are already excluded from the automaton at build time, so
         # no match can be a kept term — no per-match keep re-check is needed.
         results = []
-        lowered = text.lower()
-        for end_idx, (term_len, _term) in self.automaton.iter(lowered):
+        lowered = lower_aligned(text)
+        for end_idx, (term_len, whole) in self.automaton.iter(lowered):
             start = end_idx - term_len + 1
             end = end_idx + 1
+            if whole and not word_bounded(text, start, end):
+                continue
             results.append((start, end, text[start:end]))
         return results
 

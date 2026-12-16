@@ -144,6 +144,19 @@ class ScanTarget:
         return self.zones is not None
 
 
+def lower_aligned(text: str) -> str:
+    """``text.lower()`` with every offset unchanged (`İ` lower-cases to two characters)."""
+    low = text.lower()
+    return low if len(low) == len(text) else "".join(c if len(c.lower()) != 1 else c.lower() for c in text)
+
+
+def word_bounded(text: str, start: int, end: int) -> bool:
+    """``text[start:end]`` is a word of its own: no letter beside it, or a camelCase joint (`abcdHeader`, `myAbcd`)."""
+    before, after = text[start - 1:start], text[end:end + 1]
+    return (not before.isalpha() or (before.islower() and text[start].isupper())) and (
+        not after.isalpha() or (text[end - 1].islower() and after.isupper()))
+
+
 class Detector(ABC):
     @abstractmethod
     def detect(self, target: ScanTarget) -> list[Finding]:

@@ -47,6 +47,7 @@ from repo_sanitizer.buildsafe import (
     is_variable_slot,
     luhn_ok,
     parse_endpoint,
+    split_userinfo,
     split_endpoints,
 )
 from repo_sanitizer.detectors.endpoint import (
@@ -459,6 +460,23 @@ def _apply_literal(data: bytes, matcher: object, repl: bytes) -> bytes:
     return matcher.sub(lambda _m: repl, data)
 
 
+_SECRET_JOURNAL_MAX = 20_000
+_WORDS_RE = re.compile(r"[^\W\d_]+(?:[\s'’.,:;!?…()/-]+(?:[^\W\d_]+|\Z))*")
+
+
+def _reads_like_words(value: bytes) -> bool:
+    """`Password`, `Пароль`, `Enter your password`: a label or a sample under a password-named key. Masked all the same, but the
+    rotation list names it apart from real credentials (773 translation labels of one repo buried its one live key, f74956df).
+    When in doubt it is a credential: a long run of Latin letters, capitals inside a word, the 4×4 groups of an app password."""
+    try:
+        text = value.decode("utf-8").strip()
+    except UnicodeDecodeError:
+        return False
+    if len(text) > 400 or not _WORDS_RE.fullmatch(text) or re.fullmatch(r"[a-z]{4}(?: [a-z]{4}){3}", text):
+        return False
+    return all(len(w) <= (11 if w.isascii() else 24) and (w[1:].islower() or w.isupper() or len(w) == 1) for w in re.findall(r"[^\W\d_]+", text))
+
+
 _DIGIT_RUN = re.compile(rb"(?<!\d)\d+(?!\d)")                       # a maximal digit run
 _WORD_RUN = re.compile(rb"(?<![A-Za-z0-9_])[A-Za-z0-9_]+(?![A-Za-z0-9_])")  # a maximal identifier run
 
@@ -475,7 +493,8 @@ class LiteralScrubber:
     the old longest-first semantics for the overlaps that can occur (a raw value containing a digit run, an
     identifier value containing digits)."""
 
-    def __init__(self, salt: bytes, values, prefix: str) -> None:
+    def __init__(self, salt: bytes, values, prefix: str, on_hit=None) -> None:
+        self.on_hit = on_hit                      # called with the mask of every literal that was replaced (rotation journal)
         self.digits: dict[bytes, bytes] = {}
         self.idents: dict[bytes, bytes] = {}
         self.raw: list[tuple[bytes, bytes]] = []
@@ -499,15 +518,29 @@ class LiteralScrubber:
         for raw, mask in self.raw:
             if raw in data:
                 data = data.replace(raw, mask)
+                if self.on_hit is not None:
+                    self.on_hit(mask)
         if self.idents:
-            idents = self.idents
-            data = _WORD_RUN.sub(lambda m: idents.get(m.group(0), m.group(0)), data)
+            idents, on_hit = self.idents, self.on_hit
+
+            def _ident(m):
+                mask = idents.get(m.group(0))
+                if mask is None:
+                    return m.group(0)
+                if on_hit is not None:
+                    on_hit(mask)
+                return mask
+            data = _WORD_RUN.sub(_ident, data)
         if self.digits:
-            digits = self.digits
+            digits, on_hit = self.digits, self.on_hit
 
             def _digit(m):
                 mask = digits.get(m.group(0))
-                return m.group(0) if mask is None or in_unity_id_context(m.string, m.start()) else mask
+                if mask is None or in_unity_id_context(m.string, m.start()):
+                    return m.group(0)
+                if on_hit is not None:
+                    on_hit(mask)
+                return mask
             data = _DIGIT_RUN.sub(_digit, data)
         return data
 
@@ -535,8 +568,18 @@ class Scrubber:
         scrub_public_ips: bool = False,
         scrub_urls: bool = False,
         blank_raster_images: bool = False,
+        credential_literals: Optional[list] = None,
     ) -> None:
         self.salt = salt
+        # Rotation journal: what was masked as a CREDENTIAL, by value hash and place, never the value. The history rewrite is
+        # the only step that sees a secret of an old commit; without it the partner's list of keys to rotate missed ~50 repos.
+        self._secrets_seen: dict[tuple[str, str], dict] = {}
+        self._secrets_dropped = 0
+        self._where = ""
+        self._secret_names: set[str] = set()                    # patterns of category SECRET
+        self._rx_name: dict[re.Pattern, str] = {}
+        self._cred_masks = {("REDACTED_" + hash12(salt, v.encode("utf-8"))).encode(): _reads_like_words(v.encode("utf-8"))
+                            for v in (credential_literals or []) if v}
         # rulepack policy `blank_raster_images`: every png/jpeg/gif/webp/bmp/ico/tiff blob (by magic bytes) becomes a
         # white image of the same format and size — no logo, photo, map screenshot or EXIF/XMP ships; SVG is text
         self._blanker = None
@@ -586,6 +629,8 @@ class Scrubber:
         for item in (pii_pattern_defs or []):
             name, pattern = item[0], item[1]
             globs = list(item[2]) if len(item) > 2 and item[2] else []
+            if len(item) > 3 and item[3] == "SECRET":
+                self._secret_names.add(name)
             if any(g.lower().endswith(".svg") for g in globs):
                 self._svg_skip_names.add(name.encode())
             # A non-ASCII (Cyrillic) pattern source must be matched in str mode.
@@ -599,6 +644,7 @@ class Scrubber:
                 rx = re.compile(pattern.encode(), re.MULTILINE)
             except re.error:
                 continue
+            self._rx_name[rx] = name
             if name == "email":
                 self._email_re = rx
             elif name in _PHONE_NAMES:
@@ -617,7 +663,8 @@ class Scrubber:
                 self._other_pii.append((name.encode(), rx))
 
         # Secret literals → REDACTED_<hash>, exact byte replace (utf-8 + cp1251).
-        self._secret_scrub = LiteralScrubber(salt, secret_literals, "REDACTED_")
+        self._secret_scrub = LiteralScrubber(salt, secret_literals, "REDACTED_",
+                                             on_hit=self._note_mask if self._cred_masks else None)
         self._secret_repl = []   # legacy per-literal list, superseded by _secret_scrub (kept for callers that read it)
         # NER person names → ANON_PER_<hash> (matches replacements.mask_person).
         # Closes the leak where filter-repo resets the working tree from
@@ -672,6 +719,44 @@ class Scrubber:
         self._cut_literals = [raw for raw, _m in self._secret_scrub.raw + self._person_scrub.raw]
 
     # ── author identity ──────────────────────────────────────────────────────
+
+    # ── rotation journal ───────────────────────────────────────────────────────
+
+    def _note(self, kind: str, value: bytes) -> None:
+        """Record a masked credential. ``value`` is hashed the way its mask is, so a line of the list can be found in the result."""
+        if len(value) < 3 or b"REDACTED" in value:
+            return
+        self._note_hash(kind, hash12(self.salt, value), _reads_like_words(value))
+
+    def _note_mask(self, mask: bytes) -> None:
+        words = self._cred_masks.get(mask)
+        if words is not None:
+            self._note_hash("secret_scanner", mask[len(b"REDACTED_"):].decode(), words)
+
+    def _note_hash(self, kind: str, digest: str, words: bool) -> None:
+        e = self._secrets_seen.get((kind, digest))
+        if e is None:
+            if len(self._secrets_seen) >= _SECRET_JOURNAL_MAX:
+                self._secrets_dropped += 1
+                return
+            e = self._secrets_seen[(kind, digest)] = {"kind": kind, "hash": digest, "words": words, "where": []}
+        if len(e["where"]) < 6 and self._where not in e["where"]:
+            e["where"].append(self._where)
+
+    def _note_userinfo(self, userinfo: str) -> None:
+        """`login:password@` and `token@` are credentials, a bare login is not."""
+        login, colon, password = split_userinfo(userinfo.rstrip("@"))
+        if len(userinfo) <= 400 and is_template(password or login):       # (its patterns are quadratic on a long run of braces)
+            return
+        if colon and password:
+            self._note("url_credentials", password.encode("utf-8", "surrogateescape"))
+        elif not colon and len(login) >= 16:
+            self._note("url_credentials", login.encode("utf-8", "surrogateescape"))
+
+    def secret_report(self) -> dict:
+        """For the orchestrator's rotation list: hashes and places (``blob:<original id>``, ``path:<name>``, ``message``)."""
+        return {"secrets": list(self._secrets_seen.values()), "dropped": self._secrets_dropped,
+                "removed_paths": sorted(self._removed_paths)}
 
     def author_name(self, name: bytes) -> bytes:
         return b"Author_" + hash12(self.salt, name).encode()
@@ -736,11 +821,7 @@ class Scrubber:
         for name, rx in self._other_pii:
             if is_svg and name in self._svg_skip_names:
                 continue
-            data = rx.sub(
-                lambda m, _n=name: m.group() if in_unity_id_context(m.string, m.start())
-                else b"REDACTED_" + _n.upper() + b"_" + hash12(self.salt, m.group()[:64]).encode(),
-                data,
-            )
+            data = rx.sub(lambda m, _n=name: self._mask_whole(m, _n), data)
         # Cyrillic PII (fio_ru / ogrn_ru / kpp_ru / inn_ru): byte regexes cannot
         # match Cyrillic, so decode once (utf-8 → cp1251) and apply the str-mode
         # patterns, re-encoding in the same encoding (the masks are ASCII, so the
@@ -793,6 +874,10 @@ class Scrubber:
         drop_userinfo = not ep.templated and ep.start != ep.host_start and bool(ep.hosts)
         if drop_userinfo:
             keep[0] = False
+            self._note_userinfo(s[ep.start:ep.host_start])
+        else:
+            for a, b in ep.secrets:
+                self._note("url_credentials", s[a:b].encode("utf-8", "surrogateescape"))
         edits = [(a, b, self._hash_str(s[a:b]) + ".example.invalid") for (a, b), k in zip(ep.hosts, keep) if not k]
         if drop_userinfo:
             edits.append((ep.start, ep.host_start, ""))
@@ -826,6 +911,14 @@ class Scrubber:
     def _hash_str(self, value: str) -> str:
         return hash12(self.salt, value.encode("utf-8", "surrogateescape"))
 
+    def _mask_whole(self, m: "re.Match[bytes]", name: bytes) -> bytes:
+        raw = m.group()
+        if in_unity_id_context(m.string, m.start()):
+            return raw
+        if name.decode() in self._secret_names:
+            self._note(name.decode(), raw[:64])
+        return b"REDACTED_" + name.upper() + b"_" + hash12(self.salt, raw[:64]).encode()
+
     def _mask_if_luhn(self, m: "re.Match[bytes]", name: bytes) -> bytes:
         """Mask a card-shaped match only if its digits pass Luhn; otherwise leave it
         (numeric DATA, not a card)."""
@@ -850,6 +943,9 @@ class Scrubber:
             except UnicodeDecodeError:
                 pass
         s, e = m.start(1) - m.start(0), m.end(1) - m.start(0)
+        name = self._rx_name.get(m.re, "")
+        if name in self._secret_names:
+            self._note(name, val)
         return whole[:s] + b"REDACTED_" + hash12(self.salt, val).encode() + whole[e:]
 
     def _mask_grouped_text(self, m: "re.Match[str]", name: str) -> str:
@@ -864,6 +960,8 @@ class Scrubber:
             mask = _PHONE_MASK.decode() if quoted or m.group(1).startswith("+") else _PHONE_MASK_INT
         else:
             mask = "REDACTED_" + _hash12s(self.salt, m.group(1))
+            if name in self._secret_names:
+                self._note(name, m.group(1).encode("utf-8"))
         return whole[:s] + mask + whole[e:]
 
     def _mask_url_param(self, m: "re.Match[bytes]") -> bytes:
@@ -880,6 +978,7 @@ class Scrubber:
                 return raw
         except UnicodeDecodeError:
             pass
+        self._note("secret_url_param", val)
         return name + b"REDACTED_" + hash12(self.salt, val).encode()
 
     def _scrub_url_hosts_bytes(self, data: bytes) -> bytes:
@@ -901,6 +1000,8 @@ class Scrubber:
                 host_str = None
             if not userinfo and host_str is not None and _is_kept_url_host(host_str, self._keep):
                 return m.group(0)
+            if userinfo:
+                self._note_userinfo(userinfo.decode("utf-8", "surrogateescape"))
             return scheme + hash12(self.salt, host).encode() + b".example.invalid"
 
         data = self._url_re.sub(_repl, data)
@@ -955,6 +1056,7 @@ class Scrubber:
 
     def message(self, message: bytes) -> bytes:
         """Commit-message callback: full non-brand scrub + brand map."""
+        self._where = "message"
         out = self._scrub_nonbrand(message)
         out = apply_brand_map_bytes(out, self._brands)
         return out
@@ -969,6 +1071,8 @@ class Scrubber:
         untouched in history (the documented `notarize.js` leak rode along under a
         NUL). Skip only when a NUL is present AND the bytes do not decode as UTF-8
         (a real binary / image / compiled artifact)."""
+        oid = getattr(blob, "original_id", None)
+        self._where = "blob:" + oid.decode() if isinstance(oid, bytes) else "blob"
         try:
             blob.data = self.scrub_bytes(blob.data)
         except Exception:
@@ -1205,6 +1309,7 @@ class ConfigHistoryScrubber:
             data = original
             if mode in (b"100644", b"100755"):
                 data = self.masker.mask(data, filename.decode("utf-8", "surrogateescape"))
+            self.scrubber._where = "path:" + filename.decode("utf-8", "replace")
             data = self.scrubber.scrub_bytes(data)
             self._cache[key] = (
                 value.insert_file_with_contents(data) if data != original else blob_id

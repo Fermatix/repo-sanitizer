@@ -69,6 +69,8 @@ class FilterPlan:
     scrub_urls: bool = False                                   # Pass-1 only (non-allowlisted URL-host pass)
     blank_raster_images: bool = False                          # rulepack policy: raster image blobs → white placeholders
     mask_config_values: bool = False
+    credential_literals: list = field(default_factory=list)    # the secret_literals that are credentials (rotation journal)
+    journal_secrets: bool = False                              # Pass-1: write artifacts/history_secrets.json
 
 
 def run_history_rewrite(ctx: RunContext) -> None:
@@ -80,10 +82,14 @@ def run_history_rewrite(ctx: RunContext) -> None:
     # public-IP pass exempts exactly the allowlisted IP/domain literals.
     from repo_sanitizer.steps.scan import build_brand_terms
     _brand_terms, keep = build_brand_terms(rulepack)
+    credentials: set[str] = set()
+    secret_literals = _collect_secret_literals(ctx, credentials)
     plan = FilterPlan(
         rewrite_authors=True,
-        pii_pattern_defs=[(p.name, p.pattern.pattern, list(p.exclude_globs)) for p in rulepack.pii_patterns],
-        secret_literals=_collect_secret_literals(ctx),
+        pii_pattern_defs=[(p.name, p.pattern.pattern, list(p.exclude_globs), p.category) for p in rulepack.pii_patterns],
+        secret_literals=secret_literals,
+        credential_literals=sorted(credentials),
+        journal_secrets=True,
         person_literals=_collect_person_literals(ctx),
         brand_map_rows=[],
         deny_globs=rulepack.deny_globs,
@@ -153,7 +159,8 @@ def _gitleaks_secret_values(args: list[str], cwd: str, timeout: int | None = Non
         subprocess.run(
             args + ["--config", cfg, "--ignore-gitleaks-allow",
                     "--report-format", "json", "--report-path", report, "--no-banner"],
-            capture_output=True, text=True, timeout=timeout if timeout is not None else gitleaks_timeout(), cwd=cwd,
+            capture_output=True, text=True, errors="replace",
+            timeout=timeout if timeout is not None else gitleaks_timeout(), cwd=cwd,
         )
         # Best-effort collection: a missing / empty / corrupt report means we
         # collected nothing HERE (ok=False → caller logs and continues). It must
@@ -166,8 +173,9 @@ def _gitleaks_secret_values(args: list[str], cwd: str, timeout: int | None = Non
         return [it["Secret"] for it in items if it.get("Secret") and not is_public_chain_constant(it["Secret"], it.get("Match", ""))], True
 
 
-def _collect_secret_literals(ctx: RunContext) -> list[str]:
-    """Secret VALUES to scrub from history as exact literals.
+def _collect_secret_literals(ctx: RunContext, credentials: set[str] | None = None) -> list[str]:
+    """Secret VALUES to scrub from history as exact literals. ``credentials`` receives the ones a secret scanner named (the rest
+    are hosts and legal ids).
 
     gitleaks is not applied per-history-blob (the rewrite is regex-only), so a
     secret committed-then-deleted in an old commit would survive. Collect such
@@ -180,6 +188,7 @@ def _collect_secret_literals(ctx: RunContext) -> list[str]:
     fail-closed post-rewrite secret gate (``run_history_secret_gate``).
     """
     secrets: set[str] = set()
+    scanned: set[str] = set()
     finding_sources = (
         list(getattr(ctx, "pre_findings", []) or [])
         + list(getattr(ctx, "history_blob_pre_findings", []) or [])
@@ -202,6 +211,8 @@ def _collect_secret_literals(ctx: RunContext) -> list[str]:
             except ValueError:
                 pass
             secrets.add(val)
+            if det == "SecretsDetector":
+                scanned.add(val)
 
     work = str(ctx.work_dir)
     try:
@@ -213,21 +224,19 @@ def _collect_secret_literals(ctx: RunContext) -> list[str]:
         vals, ok = _gitleaks_secret_values(
             ["gitleaks", "detect", "--source", work, "--log-opts=--all"], cwd=work
         )
-        secrets.update(vals)
+        secrets.update(vals); scanned.update(vals)
         if not ok:
             logger.warning("full-history gitleaks pass produced no report (continuing best-effort)")
         # (2) commit MESSAGE text — gitleaks native mode does not scan messages
-        log = subprocess.run(
-            ["git", "log", "--all", "--format=%B%x00"],
-            cwd=work, capture_output=True, text=True,
-        )
-        if log.returncode == 0 and log.stdout.strip():
+        # (decoded by detection: one cp1251 message used to abort this pass for the whole repo, 9b1f4a0a)
+        messages = _git_all_commit_messages(work)
+        if messages and messages.strip():
             with tempfile.TemporaryDirectory() as md:
-                (Path(md) / "messages.txt").write_text(log.stdout, encoding="utf-8")
+                (Path(md) / "messages.txt").write_text(messages, encoding="utf-8", errors="replace")
                 mvals, _ = _gitleaks_secret_values(
                     ["gitleaks", "detect", "--no-git", "--source", md], cwd=md
                 )
-                secrets.update(mvals)
+                secrets.update(mvals); scanned.update(mvals)
     except FileNotFoundError:
         logger.warning("gitleaks not found; skipping full-history secret collection")
     except Exception as e:  # noqa: BLE001 — collection is best-effort (gate backstops)
@@ -236,7 +245,10 @@ def _collect_secret_literals(ctx: RunContext) -> list[str]:
     # a gitleaks generic hit on SOURCE CODE (`settings.WEBDEV_SDK_API_KEY`, `os.environ.get`) is not a literal to scrub:
     # stamped byte-exact over every use it broke three identifiers in 5d5c9b5c
     secrets = {v for v in secrets if not looks_like_code_expression(v)}
-    return _filter_literals(work, [s for s in secrets if len(s) >= 5], secret=True)
+    literals = _filter_literals(work, [s for s in secrets if len(s) >= 5], secret=True)
+    if credentials is not None:
+        credentials.update(v for v in literals if v in scanned)
+    return literals
 
 
 def _path_basenames(work: str) -> set[str]:
@@ -368,7 +380,7 @@ def run_history_secret_gate(ctx: RunContext) -> list:
                 subprocess.run(
                     args + ["--config", cfg, "--ignore-gitleaks-allow",
                             "--report-format", "json", "--report-path", report, "--no-banner"],
-                    capture_output=True, text=True, timeout=timeout, cwd=cwd,
+                    capture_output=True, text=True, errors="replace", timeout=timeout, cwd=cwd,
                 )
             except FileNotFoundError as e:
                 raise RuntimeError("gitleaks not installed; cannot verify history secrets") from e
@@ -564,7 +576,8 @@ def _run_filter_repo(
     script_path.write_text(script, encoding="utf-8")
 
     cmd = [sys.executable, str(script_path), str(work_dir), ctx.salt.decode(),
-           str((ctx.artifacts_dir / "config_values_history.json").resolve())]
+           str((ctx.artifacts_dir / "config_values_history.json").resolve()),
+           str((ctx.artifacts_dir / "history_secrets.json").resolve())]
     # git-filter-repo parses `git config --list` and may crash on multiline
     # shell helpers from global config; run with isolated config files.
     env = dict(os.environ)
@@ -573,7 +586,7 @@ def _run_filter_repo(
     env["GIT_CONFIG_GLOBAL"] = os.devnull
 
     result = subprocess.run(
-        cmd, capture_output=True, text=True, cwd=str(work_dir), env=env
+        cmd, capture_output=True, text=True, errors="replace", cwd=str(work_dir), env=env
     )
 
     (ctx.artifacts_dir / log_name).write_text(
@@ -609,6 +622,8 @@ def _build_filter_script(plan: FilterPlan) -> str:
     scrub_urls_repr = repr(bool(plan.scrub_urls))
     blank_images_repr = repr(bool(plan.blank_raster_images))
     mask_config_repr = repr(bool(plan.mask_config_values))
+    credential_literals_repr = repr(list(plan.credential_literals))
+    journal_repr = repr(bool(plan.journal_secrets))
 
     return textwrap.dedent(
         f'''\
@@ -658,6 +673,7 @@ def _build_filter_script(plan: FilterPlan) -> str:
             scrub_public_ips={scrub_public_ips_repr},
             scrub_urls={scrub_urls_repr},
             blank_raster_images={blank_images_repr},
+            credential_literals={credential_literals_repr},
         )
 
         args = fr.FilteringOptions.default_options()
@@ -688,6 +704,8 @@ def _build_filter_script(plan: FilterPlan) -> str:
             print("config_values_history:", config_scrubber.masker.stats)
             if any(v for k, v in config_scrubber.masker.stats.items() if k.startswith("skipped_")):
                 print("WARNING: config-value masking skipped candidates; inspect config_values_history.json", file=sys.stderr)
+        if {journal_repr}:      # value hashes and places only
+            Path(sys.argv[4]).write_text(json.dumps(scrubber.secret_report(), indent=1), encoding="utf-8")
         print(scrubber.blank_report())
         print(scrubber.chunk_report())
         print(scrubber.removed_report())

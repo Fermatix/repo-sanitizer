@@ -230,14 +230,14 @@ def _check_ref_names(ctx: RunContext) -> list[str]:
         return []
     try:
         from repo_sanitizer.steps.scan import build_brand_terms
+        from repo_sanitizer.detectors.brand_structural import BrandMatcher
         terms, _keep = build_brand_terms(rulepack)
     except Exception:  # noqa: BLE001
-        terms = set()
-    lowered_terms = {t.lower() for t in terms if t and len(t) >= 3}
+        terms = []
+    brands = BrandMatcher([t for t in terms if t and len(t.removeprefix("=")) >= 3])
     dirty: list[str] = []
     for name in heads:
-        low = name.lower()
-        if any(t in low for t in lowered_terms):
+        if brands.find(name):
             dirty.append(name)
             continue
         for p in rulepack.pii_patterns:

@@ -78,10 +78,13 @@ DOMAIN_PATTERN = re.compile(
 
 # one interpolation inside a URL; `${{ secrets.TOKEN }}` and `${a ? 'b/' : c}` hold spaces and slashes
 URL_INTERPOLATION = (r"(?:\$?\{\{[^{}\n]{0,200}\}\}|\$\{[^{}\n]{0,200}\}|\#\{[^{}\n]{0,200}\}|\$\([^()\n]{0,80}\)|\{[^{}\s\"']{0,80}\}"
-                     r"|\$[A-Za-z_]\w*|%[sd])")
+                     r"|\{\$?[A-Za-z_][\w.>\-]{0,60}\[[^{}\s]{0,60}\}|\$env:\w+|\$[A-Za-z_]\w*(?:\{[A-Z_][A-Z0-9_]{0,60}\})?|%@(?=[:@/%.\"'\s]|\Z)|%[A-Za-z_][\w.():\-]{2,80}%|%\([^()\s]{0,80}\)[sdr]|%(?:\[\d+\])?(?:[sv]|d(?![0-9A-Fa-f]))|__[A-Z][A-Z0-9_]{0,60}__|![A-Z_]{3,60}!|\\\([^()\n]{0,80}\))")
 # possessive: `${a}` also matches letter by letter, and a URL of many interpolations without an `@` would backtrack through 2^n readings
-_URL_USERINFO = r"(?:\$?\{\{[^{}\n]{0,200}\}\}|[$#]\{[^{}\n]{0,200}\}|[^/@\s\"'<>])*+"
-_URL_USERINFO_NO_QUERY = r"(?:\$?\{\{[^{}\n]{0,200}\}\}|[$#]\{[^{}\n]{0,200}\}|[^/@\s\"'<>?\#])*+"
+# `{cfg['user']}`, `$this->user`, `$db['user']`, `$ENV{USER}`, `%@`. A second URL inside braces is never a piece: it has to be judged itself.
+_URL_PIECE = (r"\$?\{\{[^{}\n]{0,200}\}\}|[$#]?\{(?![^{}\n]{0,200}://)[^{}\n]{0,200}\}|\$\w+(?:->\w+|\[[^\]\n]{0,80}\]|\{[^{}\n]{0,80}\})"
+              r"|%@(?=[:@/%]|\Z)")
+_URL_USERINFO = rf"(?:{_URL_PIECE}|[^/@\s\"'<>])*+"
+_URL_USERINFO_NO_QUERY = rf"(?:{_URL_PIECE}|[^/@\s\"'<>?\#])*+"
 
 
 # A URL's scheme + optional userinfo + host. Group 1 = scheme, group 2 =
@@ -103,7 +106,7 @@ URL_HOST_PATTERN = re.compile(
     # userinfo is never read as the host: in `https://deploy:pw@${HOST}` the template host fails below, and without the second
     # branch the engine fell back to `deploy` as the host
     rf"(https?://)(?:({_URL_USERINFO})@|(?!{_URL_USERINFO_NO_QUERY}@))"
-    r"(?![^/:\s\"'<>?#\\)\]},;]*[${(])"
+    r"(?![^/:\s\"'<>?#\\)\]},;]*(?:[${(]|%\[\d|%[sv@]|%d(?![0-9A-Fa-f]))|%[A-Za-z_][\w.():\-]{2,80}%|(?-i:__[A-Z][A-Z0-9_]{0,60}__|![A-Z_]{3,60}!))"      # `%d0%bf` is a percent-encoded letter
     r"(\[[0-9A-Fa-f:.]+\]|[^/:\s\"'<>?#\\)\]},;]+(?<!\.))",
     re.IGNORECASE,
 )
