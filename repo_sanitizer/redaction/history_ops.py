@@ -42,7 +42,9 @@ from repo_sanitizer.buildsafe import (
     contains_mask,
     doc_ipv4,
     doc_ipv6,
+    fbx_blob,
     in_unity_id_context,
+    is_fbx_text,
     in_version_context,
     is_identifier,
     is_template,
@@ -1254,7 +1256,7 @@ class Scrubber:
         callback calls this directly so a failed transformation fails the run.
         """
         if self._blanker is not None:
-            white = self._blanker.blank(data)
+            white = self._blanker.blank(data, self._where[5:] if self._where.startswith("path:") else "")
             if white is not None:
                 return white
         if b"\x00" in data[:8192] and not _decodes_as_text(data):
@@ -1284,7 +1286,7 @@ class Scrubber:
         self._prepare_cut_patterns()
         is_svg = bool(self._svg_skip_names) and _looks_like_svg(data)
         spans = self._chunk_spans(data)
-        with tempfile.TemporaryFile(dir=scrub_spool_dir()) as out:
+        with tempfile.TemporaryFile(dir=scrub_spool_dir()) as out, fbx_blob(is_fbx_text(data)):
             for start, end in spans:
                 chunk = data[start:end]
                 if self._blanker is not None:

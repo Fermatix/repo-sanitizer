@@ -1,5 +1,5 @@
 """White placeholders for raster images (rulepack policy `blank_raster_images: true`, off by default) — every
-png/jpeg/gif/webp/bmp/ico/tiff/heic/avif blob in the WHOLE history is replaced
+png/jpeg/gif/webp/bmp/ico/tiff/heic/avif/tga/dds/exr/psd/psb/hdr blob in the WHOLE history is replaced
 by a blank white image of the SAME format and pixel size under the same path (user decision 2026-09-03: the client
 does not need the pictures; the build must not break; nothing of the original picture may ship — logos, photos,
 map screenshots, EXIF/XMP metadata with author names and paths all go with it). SVG is text and is NOT touched
@@ -12,6 +12,8 @@ import io
 import re
 from collections import Counter
 
+from repo_sanitizer.redaction import raster_writers as RW
+
 MAGIC = (
     (b"\x89PNG\r\n\x1a\n", "PNG"),
     (b"\xff\xd8\xff", "JPEG"),
@@ -23,7 +25,16 @@ MAGIC = (
     (b"MM\x00*", "TIFF"),
 )
 MAX_PIXELS = 100_000_000      # above this the placeholder keeps the aspect ratio at 8192 on the long side (memory)
-FORMATS = ("PNG", "JPEG", "GIF", "WEBP", "BMP", "ICO", "TIFF", "AVIF", "HEIF")
+# DDS is written as DXT1 from an RGB image (3 bytes a pixel while it is coded; a grey DDS is not read by every decoder)
+_MAX_PIXELS_OF = {"DDS": 16_777_216}
+# the longest side a placeholder may have (a corrupt header must not plan a 463 409 500 × 1 image): PSD v1 allows 30 000,
+# a run-length HDR scan line 32 767, TGA 65 535
+_MAX_SIDE = 65_535
+_MAX_SIDE_OF = {"PSD": 30_000, "HDR": 32_767}
+FORMATS = ("PNG", "JPEG", "GIF", "WEBP", "BMP", "ICO", "TIFF", "AVIF", "HEIF", "TGA", "DDS", "EXR", "PSD", "PSB", "HDR")
+# 2026-12-17 (c37df32d): the texture formats of game repositories. Pillow writes TGA and DDS; the white EXR, PSD / PSB and
+# HDR files come from ``raster_writers``, and so do their sizes (Pillow cannot open EXR or HDR at all).
+_OWN_SIZE = {"EXR": RW.exr_size, "PSD": RW.psd_size, "PSB": RW.psd_size, "HDR": RW.hdr_size, "DDS": RW.dds_size}
 # ISO-BMFF still images (8e432e91: an iPhone IMG_*.heic shipped a real photo — heic/avif are allowed binary extensions but
 # had no magic here): `....ftyp<brand>` with an IMAGE major brand. Video brands (isom, mp41, mp42, qt, M4V …) are not here.
 # Pillow writes AVIF when built with libavif; HEIF has no writer → the PNG fallback (a white PNG under the old name).
@@ -31,10 +42,19 @@ _HEIF_BRANDS = {b"heic": "HEIF", b"heix": "HEIF", b"hevc": "HEIF", b"hevx": "HEI
                 b"hevm": "HEIF", b"hevs": "HEIF", b"mif1": "HEIF", b"msf1": "HEIF", b"avif": "AVIF", b"avis": "AVIF"}
 
 
-def sniff(data: bytes) -> str | None:
-    """Raster format by magic bytes, or None (text, SVG, PDF, fonts, archives, video, …)."""
+def sniff(data: bytes, path: str = "") -> str | None:
+    """Raster format by magic bytes, or None (text, SVG, PDF, fonts, archives, video, …). TGA has no magic: its footer or,
+    under a TGA file name (``path``), a header only a TGA writer makes."""
     if len(data) < 4:
         return None
+    if data.startswith(RW.EXR_MAGIC):
+        return "EXR"
+    if data.startswith(RW.PSD_MAGIC) and data[4:6] in (b"\x00\x01", b"\x00\x02"):
+        return "PSB" if data[4:6] == b"\x00\x02" else "PSD"
+    if RW.HDR_MAGIC_RE.match(data):                      # an unreadable resolution line: unsized, a 1 × 1 HDR
+        return "HDR"
+    if data.startswith(RW.DDS_MAGIC):
+        return "DDS"
     if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
         return "WEBP"
     if data[4:8] == b"ftyp" and data[8:12] in _HEIF_BRANDS:
@@ -42,6 +62,8 @@ def sniff(data: bytes) -> str | None:
     for magic, fmt in MAGIC:
         if data.startswith(magic):
             return fmt
+    if RW.tga_size(data, path):
+        return "TGA"
     return None
 
 
@@ -79,7 +101,12 @@ class Blanker:
         self.bytes_in = 0
         self.bytes_out = 0
 
-    def size_of(self, data: bytes) -> tuple[int, int] | None:
+    def size_of(self, data: bytes, fmt: str = "", path: str = "") -> tuple[int, int] | None:
+        if fmt == "TGA":
+            return RW.tga_size(data, path)
+        own = _OWN_SIZE.get(fmt)                          # DDS too: Pillow refuses some DX10 pixel formats it could size
+        if own is not None:
+            return own(data)
         try:
             from PIL import Image
             with Image.open(io.BytesIO(data)) as im:   # lazy: reads the header only
@@ -88,24 +115,32 @@ class Blanker:
         except Exception:  # noqa: BLE001 — corrupt / truncated / bomb-guarded → unsized
             return None
 
-    def blank(self, data: bytes) -> bytes | None:
-        """Bytes of a white image like `data` (same format and size), or None when `data` is not a raster image."""
-        fmt = sniff(data)
+    def blank(self, data: bytes, path: str = "") -> bytes | None:
+        """Bytes of a white image like `data` (same format and size), or None when `data` is not a raster image. ``path``
+        (when the caller knows it) lets a TGA without its footer be recognised by its file name."""
+        fmt = sniff(data, path)
         if fmt is None:
             return None
-        size = self.size_of(data)
+        size = self.size_of(data, fmt, path)
         if size is None:
             self.unsized += 1
             size = (1, 1)
         if fmt == "ICO":
             size = (min(size[0], 256), min(size[1], 256))
-        if size[0] * size[1] > MAX_PIXELS:
-            scale = (MAX_PIXELS / (size[0] * size[1])) ** 0.5
+        cap = _MAX_PIXELS_OF.get(fmt, MAX_PIXELS)
+        if size[0] * size[1] > cap:
+            scale = (cap / (size[0] * size[1])) ** 0.5
             size = (max(1, int(size[0] * scale)), max(1, int(size[1] * scale)))
+        side = _MAX_SIDE_OF.get(fmt, _MAX_SIDE)
+        size = (min(size[0], side), min(size[1], side))
         key = (fmt, size)
         out = self.cache.get(key)
         if out is None:
-            out = self._render(fmt, size)
+            try:
+                out = self._render(fmt, size)
+            except Exception:  # noqa: BLE001 — never fail the history rewrite on a picture: a 1 × 1 one of its format
+                self.unsized += 1
+                out = self._render(fmt, (1, 1))
             self.cache[key] = out
         self.stats[fmt] += 1
         self.bytes_in += len(data)
@@ -113,10 +148,24 @@ class Blanker:
         return out
 
     def _render(self, fmt: str, size: tuple[int, int]) -> bytes:
+        if fmt == "EXR":
+            return RW.white_exr(*size)
+        if fmt in ("PSD", "PSB"):
+            return RW.white_psd(*size, version=2 if fmt == "PSB" else 1)
+        if fmt == "HDR":
+            return RW.white_hdr(*size)
         from PIL import Image
+        if fmt == "DDS":
+            buf = io.BytesIO()
+            try:                                          # DXT1 writing needs Pillow 11+ (the server runs 12.3)
+                Image.new("RGB", size, (255, 255, 255)).save(buf, format="DDS", pixel_format="DXT1")
+                return buf.getvalue()
+            except Exception:  # noqa: BLE001 — an older Pillow: the generic path below (L, then the PNG fallback)
+                pass
         im = Image.new("L", size, 255)           # 1 byte per pixel: a 24 MP photo costs 24 MB transiently
         buf = io.BytesIO()
-        kwargs = {"quality": 40} if fmt == "JPEG" else ({"sizes": [size]} if fmt == "ICO" else {})
+        kwargs = ({"quality": 40} if fmt == "JPEG" else {"sizes": [size]} if fmt == "ICO"
+                  else {"compression": "tga_rle"} if fmt == "TGA" else {})
         try:
             im.save(buf, format=fmt, **kwargs)
         except Exception:  # noqa: BLE001 — a container Pillow cannot write here: still a valid picture, as PNG

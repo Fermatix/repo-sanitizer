@@ -20,6 +20,8 @@ subprocess (where the Scrubber lives) as well as in the gate.
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import hmac
 import json
 import math
@@ -358,6 +360,50 @@ _UNITY_TABLE_RX = _str_and_bytes(_UNITY_NAME_TABLE)
 _UNITY_OUT_RX = _str_and_bytes(r"\n(?! {6})")           # a line that leaves the table
 _UNITY_KEY_BEFORE, _UNITY_KEY_AFTER = _str_and_bytes(r"\n {4}\Z"), _str_and_bytes(r"\d{1,20}:(?: |\r?\n)")      # `m_TOS:` of an avatar, hash of a bone: its path (94d2786d)
 _UNITY_TOS_OUT = _str_and_bytes(r"\n(?! {4})")
+# An ASCII FBX model (2026-12-17, c37df32d: 406 631 animation key times of 120 character animations — `KeyTime: *N { a:
+# 0,1924423250,…,84691236000,… }`, 46 186 158 000 ticks a second — became REDACTED_PHONE_RU_…): every number outside a
+# quoted string is model data. A string (`P: "Comment", "KString", "", "", "…"`) is still scrubbed.
+_FBX_HEAD_RX = _str_and_bytes(r"; FBX \d+\.\d+\.\d+ project file", r"\A", "\ufeff?")
+_FBX_BLOB: "contextvars.ContextVar[bool]" = contextvars.ContextVar("fbx_blob", default=False)
+
+
+def is_fbx_text(data) -> bool:
+    """True for the text of an ASCII FBX file (str or bytes); a binary FBX starts with `Kaydara FBX Binary`."""
+    return bool(_FBX_HEAD_RX[isinstance(data, (bytes, bytearray))].match(data[:96]))
+
+
+@contextlib.contextmanager
+def fbx_blob(flag: bool):
+    """While a big FBX text is scrubbed in chunks, the chunks after the first have no head: say what the blob is."""
+    token = _FBX_BLOB.set(bool(flag))
+    try:
+        yield
+    finally:
+        _FBX_BLOB.reset(token)
+
+
+_FBX_NUMBERS_ONLY = _str_and_bytes(r"[0-9,.+\-eE \t]*\Z")
+
+
+def _fbx_line_data(line, q, semi) -> bool:
+    """Not a `;` comment line, and an even number of `"` before the digits (outside a string)."""
+    return not line.lstrip().startswith(semi) and line.count(q) % 2 == 0
+
+
+def _fbx_data(text, start: int, k: bool) -> bool:
+    """The digits at ``start`` are model data: outside a quoted string and outside a `;` comment line."""
+    q, nl, semi = (b'"', b"\n", b";") if k else ('"', "\n", ";")
+    lo = max(0, start - 400)
+    seg = text[lo:start]
+    i = seg.rfind(nl)
+    if i >= 0 or lo == 0:
+        return _fbx_line_data(seg[i + 1:], q, semi)
+    if _FBX_NUMBERS_ONLY[k].match(seg):              # inside a long array line: nothing but numbers before
+        return True
+    ls = text.rfind(nl, max(0, start - 20_000), lo)
+    if ls >= 0 or start <= 20_000:
+        return _fbx_line_data(text[ls + 1:start], q, semi)
+    return False                                       # a long line that is not a run of numbers: the safe side
 _UNITY_ID_WINDOW = 192
 
 
@@ -366,8 +412,10 @@ def in_unity_id_context(text, start: int) -> bool:
     start with a digit — a token, a JWT, `+7…` — is never an id, whatever key it sits under."""
     if not text[start:start + 1].isdigit():
         return False
+    k = isinstance(text, (bytes, bytearray))
+    if _FBX_BLOB.get() or _FBX_HEAD_RX[k].match(text[:96]):
+        return _fbx_data(text, start, k)
     pre = text[max(0, start - _UNITY_ID_WINDOW):start]
-    k = isinstance(pre, (bytes, bytearray))
     if _UNITY_ID_RX[k].search(pre):
         return True
     head = _UNITY_HEAD_RX[k].match(text)
