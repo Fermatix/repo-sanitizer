@@ -684,6 +684,7 @@ class Scrubber:
         scrub_public_ips: bool = False,
         scrub_urls: bool = False,
         blank_raster_images: bool = False,
+        blank_fonts: bool = False,
         credential_literals: Optional[list] = None,
         keep_uuids: Optional[list] = None,
     ) -> None:
@@ -705,6 +706,12 @@ class Scrubber:
         if blank_raster_images:
             from repo_sanitizer.redaction.blank_images import Blanker
             self._blanker = Blanker()
+        # rulepack policy `blank_fonts` (2026-12-18): every font blob and every base64 font inside a text blob becomes an
+        # empty font of the same format — a client's corporate typeface names the client in its binary name table
+        self._font_blanker = None
+        if blank_fonts:
+            from repo_sanitizer.redaction.blank_fonts import FontBlanker
+            self._font_blanker = FontBlanker()
         self.rewrite_authors = rewrite_authors
 
         # Allowlisted IP/domain literals (lowercased), exempt from the IP/URL pass.
@@ -1259,11 +1266,21 @@ class Scrubber:
             white = self._blanker.blank(data, self._where[5:] if self._where.startswith("path:") else "")
             if white is not None:
                 return white
+        if self._font_blanker is not None:
+            empty = self._font_step(self._font_blanker.blank, data)
+            if empty is not None:
+                return empty
         if b"\x00" in data[:8192] and not _decodes_as_text(data):
             if holds_private_key(data):
                 self._note("key_store", data)
                 return b"REDACTED\n"
             return data
+        if self._font_blanker is not None:
+            # fonts embedded as base64 in CSS / HTML / JS text — on the WHOLE blob, before any chunking: a run longer
+            # than a chunk-cut window would otherwise keep its tail as raw base64 in the next chunk
+            got = self._font_step(self._font_blanker.blank_text, data)
+            if got is not None:
+                data = got
         if self._chunk_threshold and len(data) > self._chunk_threshold:
             try:
                 return self._scrub_chunked(data)        # oversized text blob: same transforms, bounded memory
@@ -1277,6 +1294,17 @@ class Scrubber:
         if self._blanker is not None:
             data = self._blanker.blank_data_uris(data)      # rasters embedded as base64 data URIs in text (3a8089e9)
         return apply_brand_map_bytes(self._scrub_nonbrand(data), self._brands)
+
+    def _font_step(self, fn, data: bytes):
+        """A font-blanker call that can never cost the blob the rest of its scrub: the legacy blob callback swallows an
+        exception and keeps the ORIGINAL bytes (no PII / secret / brand pass at all), so a font bug is logged, counted
+        and the blob goes on unblanked."""
+        try:
+            return fn(data)
+        except Exception as e:  # noqa: BLE001 — MemoryError included: the scrub below still has to run
+            logger.warning("blank_fonts failed (%s: %s) on %d bytes; blob kept unblanked", type(e).__name__, e, len(data))
+            self._font_blanker.failed += 1
+            return None
 
     # ── oversized blobs ────────────────────────────────────────────────────────
 
@@ -1406,13 +1434,22 @@ class Scrubber:
                 + (f"; {st['failed']} fell back to the whole-blob scrub" if st.get("failed") else "") + ")")
 
     def blank_report(self) -> str:
-        """One line for the rewrite log: how many raster image blobs became white placeholders."""
+        """The rewrite-log line(s): raster image blobs that became white placeholders; when the font policy is on, a
+        second line with the fonts that became empty fonts."""
         if self._blanker is None:
-            return "blank_raster_images: off"
-        r = self._blanker.report()
-        return (f"blank_raster_images: {r['blobs']} raster image blob(s) replaced by white placeholders {r['by_format']} "
-                f"(unsized {r['unsized']}, png-fallback {r['fallback_png']}, {r['bytes_in'] // 1024} KB -> {r['bytes_out'] // 1024} KB); "
-                f"data-URI rasters in text blobs: {r.get('data_uris', 0)}; svg untouched")
+            line = "blank_raster_images: off"
+        else:
+            r = self._blanker.report()
+            line = (f"blank_raster_images: {r['blobs']} raster image blob(s) replaced by white placeholders {r['by_format']} "
+                    f"(unsized {r['unsized']}, png-fallback {r['fallback_png']}, {r['bytes_in'] // 1024} KB -> {r['bytes_out'] // 1024} KB); "
+                    f"data-URI rasters in text blobs: {r.get('data_uris', 0)}; svg untouched")
+        if self._font_blanker is not None:
+            f = self._font_blanker.report()
+            line += (f"\nblank_fonts: {f['blobs']} font blob(s) replaced by empty fonts {f['by_format']}; "
+                     f"base64 fonts in text blobs: {f['embedded']} {f['embedded_by_format']} "
+                     f"({f['bytes_in'] // 1024} KB -> {f['bytes_out'] // 1024} KB)"
+                     + (f"; FAILED on {f['failed']} blob(s), kept unblanked" if f.get("failed") else ""))
+        return line
 
     # ── path handling ──────────────────────────────────────────────────────────
 

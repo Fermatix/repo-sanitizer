@@ -70,6 +70,7 @@ class FilterPlan:
     scrub_public_ips: bool = False                             # Pass-1 only (public-IP pass)
     scrub_urls: bool = False                                   # Pass-1 only (non-allowlisted URL-host pass)
     blank_raster_images: bool = False                          # rulepack policy: raster image blobs → white placeholders
+    blank_fonts: bool = False                                  # rulepack policy: font blobs / base64 fonts → empty fonts
     mask_config_values: bool = False
     keep_uuids: list = field(default_factory=list)             # the ones that stand in paths
     credential_literals: list = field(default_factory=list)    # the secret_literals that are credentials (rotation journal)
@@ -103,6 +104,7 @@ def run_history_rewrite(ctx: RunContext) -> None:
         scrub_public_ips=True,
         scrub_urls=True,
         blank_raster_images=rulepack.blank_raster_images,
+        blank_fonts=rulepack.blank_fonts,
         mask_config_values=rulepack.mask_config_values,
     )
     if plan.blank_raster_images:
@@ -659,6 +661,7 @@ def _build_filter_script(plan: FilterPlan) -> str:
     scrub_public_ips_repr = repr(bool(plan.scrub_public_ips))
     scrub_urls_repr = repr(bool(plan.scrub_urls))
     blank_images_repr = repr(bool(plan.blank_raster_images))
+    blank_fonts_repr = repr(bool(getattr(plan, "blank_fonts", False)))
     mask_config_repr = repr(bool(plan.mask_config_values))
     credential_literals_repr = repr(list(plan.credential_literals))
     keep_uuids_repr = repr(list(plan.keep_uuids))
@@ -712,6 +715,7 @@ def _build_filter_script(plan: FilterPlan) -> str:
             scrub_public_ips={scrub_public_ips_repr},
             scrub_urls={scrub_urls_repr},
             blank_raster_images={blank_images_repr},
+            blank_fonts={blank_fonts_repr},
             credential_literals={credential_literals_repr},
             keep_uuids={keep_uuids_repr},
         )
