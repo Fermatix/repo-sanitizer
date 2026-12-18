@@ -406,12 +406,52 @@ def _fbx_data(text, start: int, k: bool) -> bool:
     return False                                       # a long line that is not a run of numbers: the safe side
 _UNITY_ID_WINDOW = 192
 
+# Adobe Animate XFL shape data (`LIBRARY/*.xml`, `DOMDocument.xml`): `<Edge edges="!6024 2840|5961 2840!…"/>`,
+# `cubics="…"` — runs of coordinates that read as a card / phone number. Pass-1 put REDACTED markers into them and the shapes
+# broke (e35f867f, a87ef758, 18.12). Only inside such an attribute OF AN `<Edge` TAG in a file that starts as an XFL document:
+# frame ActionScript (`<script><![CDATA[var edges="…"`) and `selectededges="…"` stay scrubbed (review).
+_XFL_HEAD_RX = _str_and_bytes(r"\s*(?:<\?xml[^>]{0,200}\?>\s*)?(?:<!--(?:(?!-->)(?s:.)){0,500}-->\s*)*<DOM(?:SymbolItem|Document|Timeline)\b",
+                              r"\A", "\ufeff?")
+_XFL_ATTR_RX = _str_and_bytes(r"\s(?:edges|cubics)=\Z")
+_XFL_EDGE_TAG_RX = _str_and_bytes(r"<Edge\s[^<>]*\Z")
+_XFL_WINDOW = 1_000_000
+_xfl_memo: list = [None]        # (the text itself, opening quote, closing quote, verdict): one `re.sub` walks a long value;
+                                # the object, not its id — a freed blob's id is reused by the next one (review)
+
+
+def in_xfl_vector_data(text, start: int) -> bool:
+    """True if ``start`` lies inside an `edges="…"` / `cubics="…"` attribute value of an `<Edge` tag in an Animate XFL
+    document (str or bytes)."""
+    k = isinstance(text, (bytes, bytearray))
+    if not _XFL_HEAD_RX[k].match(text[:2048]):
+        return False
+    memo = _xfl_memo[0]
+    if memo is not None and memo[0] is text and memo[1] < start < memo[2]:
+        return memo[3]
+    quote = b'"' if k else '"'
+    q = text.rfind(quote, max(0, start - _XFL_WINDOW), start)
+    close = text.find(quote, start)
+    if q < 0:           # no quote in the window: nor for any later start before the next quote — memoised (review 3)
+        _xfl_memo[0] = (text, start - 1, len(text) if close < 0 else close, False)
+        return False
+    lt = text.rfind(b"<" if k else "<", max(0, q - 1000), q)
+    ok = lt >= 0 and bool(_XFL_ATTR_RX[k].search(text, max(lt, q - 8), q)) and bool(_XFL_EDGE_TAG_RX[k].match(text, lt, q))
+    if close < 0:
+        close = len(text)
+    if ok and text.find(b"<" if k else "<", q, close) >= 0:       # an unclosed value runs into the next tags: not data
+        ok = False
+    _xfl_memo[0] = (text, q, close, ok)
+    return ok
+
 
 def in_unity_id_context(text, start: int) -> bool:
-    """True if the DIGITS at ``start`` of ``text`` (str or bytes) are a Unity object id / creation time. Anything that does not
-    start with a digit — a token, a JWT, `+7…` — is never an id, whatever key it sits under."""
+    """True if the DIGITS at ``start`` of ``text`` (str or bytes) are a Unity object id / creation time — or an Animate XFL
+    shape coordinate (`in_xfl_vector_data`). Anything that does not start with a digit — a token, a JWT, `+7…` — is never an
+    id, whatever key it sits under."""
     if not text[start:start + 1].isdigit():
         return False
+    if in_xfl_vector_data(text, start):
+        return True
     k = isinstance(text, (bytes, bytearray))
     if _FBX_BLOB.get() or _FBX_HEAD_RX[k].match(text[:96]):
         return _fbx_data(text, start, k)
